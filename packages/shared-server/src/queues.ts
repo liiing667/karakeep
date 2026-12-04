@@ -339,10 +339,26 @@ export const AssetPreprocessingQueue =
   });
 
 // Webhook worker
+export const zWebhookPayloadSchema = z.object({
+  // Stable delivery identity. Retries send the exact same value and body so
+  // receivers can deduplicate one event to one delivery.
+  jobId: z.string(),
+  bookmarkId: z.string(),
+  userId: z.string(),
+  url: z.string().optional(),
+  type: z.string().optional(),
+  operation: z.enum(["crawled", "created", "edited", "ai tagged", "deleted"]),
+});
+export type ZWebhookPayload = z.infer<typeof zWebhookPayloadSchema>;
+
 export const zWebhookRequestSchema = z.object({
   bookmarkId: z.string(),
   operation: z.enum(["crawled", "created", "edited", "ai tagged", "deleted"]),
   userId: z.string().optional(),
+  // New jobs point at a stored delivery row. Jobs queued before the delivery
+  // table existed don't have these fields and take the legacy path.
+  deliveryId: z.string().optional(),
+  payload: zWebhookPayloadSchema.optional(),
 });
 export type ZWebhookRequest = z.infer<typeof zWebhookRequestSchema>;
 export const WebhookQueue = createDeferredQueue<ZWebhookRequest>(

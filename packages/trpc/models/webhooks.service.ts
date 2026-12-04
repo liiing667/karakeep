@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { DB } from "@karakeep/db";
 import type { webhooksTable } from "@karakeep/db/schema";
 import serverConfig from "@karakeep/shared/config";
+import type { ZWebhookDelivery } from "@karakeep/shared/types/webhooks";
 import {
   zNewWebhookSchema,
   zUpdateWebhookSchema,
@@ -12,7 +13,11 @@ import {
 import type { Actor, Authorized } from "../lib/actor";
 import { actorUserId, assertOwnership, authorize } from "../lib/actor";
 import { WebhooksRepo } from "./webhooks.repo";
-import { WebhookQueue, ZWebhookRequest } from "@karakeep/shared-server";
+import {
+  WebhookQueue,
+  ZWebhookPayload,
+  ZWebhookRequest,
+} from "@karakeep/shared-server";
 import { EnqueueOptions } from "@karakeep/shared/queueing";
 
 type Webhook = typeof webhooksTable.$inferSelect;
@@ -60,11 +65,24 @@ export class WebhooksService {
     if (!updated) {
       throw new TRPCError({ code: "NOT_FOUND" });
     }
+    if (input.enabled === false) {
+      // Stop deliveries that were queued while the webhook was still enabled.
+      // The worker also re-checks `enabled`, so jobs that are already running
+      // won't deliver another attempt.
+      await this.repo.cancelPendingDeliveries(webhook.id);
+    }
     return updated;
   }
 
   async getAll(actor: Actor): Promise<Webhook[]> {
     return await this.repo.getAll(actorUserId(actor));
+  }
+
+  async getDeliveries(
+    actor: Actor,
+    limit: number,
+  ): Promise<ZWebhookDelivery[]> {
+    return await this.repo.getDeliveriesForUser(actorUserId(actor), limit);
   }
 
   async delete(webhook: Authorized<Webhook>): Promise<void> {
@@ -80,17 +98,65 @@ export class WebhooksService {
     userId: string,
     opts?: EnqueueOptions,
   ) {
-    const count = await this.repo.countByUser(userId);
-    if (count === 0) {
+    const webhooks = await this.repo.getAll(userId);
+    const matchingWebhooks = webhooks.filter(
+      (webhook) => webhook.enabled && webhook.events.includes(operation),
+    );
+    if (matchingWebhooks.length === 0) {
       return;
     }
-    await WebhookQueue.enqueue(
-      {
-        bookmarkId,
-        userId,
-        operation,
-      },
-      opts,
+
+    // Snapshot the bookmark now, while the event is being produced. The worker
+    // must never re-read it, otherwise a retry can send fields that changed
+    // after the event and look like a second event to the receiver.
+    const bookmark = await this.repo.getBookmarkSnapshot(bookmarkId);
+    const deliverableUserId = userId || bookmark?.userId;
+    if (!deliverableUserId) {
+      return;
+    }
+    if (!bookmark && operation !== "deleted") {
+      return;
+    }
+
+    const deliveries = await this.repo.createDeliveries(
+      matchingWebhooks.map((webhook) => {
+        const payload: ZWebhookPayload = {
+          // Filled below once the delivery row has its stable id.
+          jobId: "",
+          bookmarkId,
+          userId: deliverableUserId,
+          url: bookmark?.link?.url,
+          type: bookmark?.type,
+          operation,
+        };
+        return {
+          webhookId: webhook.id,
+          bookmarkId,
+          operation,
+          payload: JSON.stringify(payload),
+        };
+      }),
     );
+
+    const jobs = deliveries.map(async (delivery) => {
+      const payload = JSON.parse(delivery.payload) as ZWebhookPayload;
+      payload.jobId = delivery.id;
+      const stablePayload = JSON.stringify(payload);
+      await this.repo.persistDeliveryPayload(delivery.id, stablePayload);
+      await WebhookQueue.enqueue(
+        {
+          bookmarkId,
+          userId: deliverableUserId,
+          operation,
+          deliveryId: delivery.id,
+          payload,
+        },
+        {
+          ...opts,
+          idempotencyKey: `webhook-delivery:${delivery.id}`,
+        },
+      );
+    });
+    await Promise.all(jobs);
   }
 }

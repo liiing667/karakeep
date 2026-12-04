@@ -2,6 +2,8 @@
 
 import React from "react";
 import { ActionButton } from "@/components/ui/action-button";
+import { Badge } from "@/components/ui/badge";
+import FormattedDate from "@/components/ui/formatted-date";
 import {
   Form,
   FormControl,
@@ -17,6 +19,7 @@ import { FullPageSpinner } from "@/components/ui/full-page-spinner";
 import { Input } from "@/components/ui/input";
 import { PasswordInput } from "@/components/ui/password-input";
 import { toast } from "@/components/ui/sonner";
+import { Switch } from "@/components/ui/switch";
 import { useTranslation } from "@/lib/i18n/client";
 import { cn } from "@/lib/utils";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -27,6 +30,7 @@ import { z } from "zod";
 
 import { useTRPC } from "@karakeep/shared-react/trpc";
 import {
+  ZWebhookDelivery,
   zNewWebhookSchema,
   zUpdateWebhookSchema,
   ZWebhook,
@@ -535,6 +539,20 @@ export function WebhookRow({ webhook }: { webhook: ZWebhook }) {
       },
     }),
   );
+  const { mutate: updateWebhook, isPending: isToggling } = useMutation(
+    api.webhooks.update.mutationOptions({
+      onSuccess: () => {
+        toast({
+          description: t("settings.webhooks.webhook_updated"),
+        });
+        queryClient.invalidateQueries(api.webhooks.list.pathFilter());
+        queryClient.invalidateQueries(api.webhooks.deliveries.pathFilter());
+      },
+      onError: (e) => {
+        toast({ variant: "destructive", description: e.message });
+      },
+    }),
+  );
 
   const tokenLabel = webhook.hasToken
     ? t("settings.webhooks.edit_auth_token")
@@ -548,6 +566,28 @@ export function WebhookRow({ webhook }: { webhook: ZWebhook }) {
       <TableCell className={stackedTable.cell}>
         <StackedLabel>{t("settings.webhooks.events.title")}</StackedLabel>
         {webhook.events.join(", ")}
+      </TableCell>
+      <TableCell className={stackedTable.cell}>
+        <StackedLabel>{t("settings.webhooks.status")}</StackedLabel>
+        <div className="flex items-center gap-2">
+          <Switch
+            checked={webhook.enabled}
+            disabled={isToggling}
+            onCheckedChange={(enabled) =>
+              updateWebhook({ webhookId: webhook.id, enabled })
+            }
+            aria-label={
+              webhook.enabled
+                ? t("settings.webhooks.disable_webhook")
+                : t("settings.webhooks.enable_webhook")
+            }
+          />
+          <span className="text-sm text-muted-foreground">
+            {webhook.enabled
+              ? t("settings.webhooks.enabled")
+              : t("settings.webhooks.disabled")}
+          </span>
+        </div>
       </TableCell>
       <TableCell className={stackedTable.cell}>
         <StackedLabel>{t("settings.webhooks.auth_token")}</StackedLabel>
@@ -613,6 +653,98 @@ export function WebhookRow({ webhook }: { webhook: ZWebhook }) {
   );
 }
 
+function DeliveryStatusBadge({ status }: { status: ZWebhookDelivery["status"] }) {
+  const { t } = useTranslation();
+  const variant =
+    status === "failed"
+      ? "destructive"
+      : status === "delivered"
+        ? "default"
+        : "secondary";
+  return (
+    <Badge variant={variant} className="capitalize">
+      {t(`settings.webhooks.delivery_status.${status}`)}
+    </Badge>
+  );
+}
+
+function DeliveryHistory() {
+  const api = useTRPC();
+  const { t } = useTranslation();
+  const { data } = useQuery({
+    ...api.webhooks.deliveries.queryOptions({ limit: 50 }),
+    refetchInterval: (query) =>
+      query.state.data?.deliveries.some(
+        (delivery) => delivery.status === "pending",
+      )
+        ? 3000
+        : false,
+  });
+  const deliveries = data?.deliveries ?? [];
+  return (
+    <SettingsSection
+      title={t("settings.webhooks.delivery_history")}
+      description={t("settings.webhooks.delivery_history_description")}
+      count={deliveries.length || undefined}
+    >
+      {deliveries.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          {t("settings.webhooks.no_deliveries")}
+        </p>
+      ) : (
+        <Table inCard className={cn(stackedTable.table, "sm:table-auto")}>
+          <TableHeader className={stackedTable.header}>
+            <TableRow>
+              <TableHead>{t("settings.webhooks.webhook_url")}</TableHead>
+              <TableHead>{t("settings.webhooks.events.title")}</TableHead>
+              <TableHead>{t("settings.webhooks.status")}</TableHead>
+              <TableHead>{t("settings.webhooks.delivery_attempts")}</TableHead>
+              <TableHead>{t("settings.webhooks.delivery_time")}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody className={stackedTable.body}>
+            {deliveries.map((delivery) => (
+              <TableRow key={delivery.id} className={stackedTable.row}>
+                <TableCell
+                  className={cn(stackedTable.primaryCell, "break-all")}
+                >
+                  {delivery.webhookUrl}
+                  <div className="mt-1 font-normal text-xs text-muted-foreground">
+                    {t("settings.webhooks.delivery_bookmark")}:{" "}
+                    {delivery.bookmarkId}
+                  </div>
+                </TableCell>
+                <TableCell className={stackedTable.cell}>
+                  <StackedLabel>
+                    {t("settings.webhooks.events.title")}
+                  </StackedLabel>
+                  {delivery.operation}
+                </TableCell>
+                <TableCell className={stackedTable.cell}>
+                  <StackedLabel>{t("settings.webhooks.status")}</StackedLabel>
+                  <DeliveryStatusBadge status={delivery.status} />
+                </TableCell>
+                <TableCell className={stackedTable.cell}>
+                  <StackedLabel>
+                    {t("settings.webhooks.delivery_attempts")}
+                  </StackedLabel>
+                  {delivery.attempts}
+                </TableCell>
+                <TableCell className={stackedTable.cell}>
+                  <StackedLabel>
+                    {t("settings.webhooks.delivery_time")}
+                  </StackedLabel>
+                  <FormattedDate date={delivery.createdAt} />
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </SettingsSection>
+  );
+}
+
 export default function WebhookSettings() {
   const api = useTRPC();
   const { t } = useTranslation();
@@ -648,6 +780,7 @@ export default function WebhookSettings() {
               <TableRow>
                 <TableHead>{t("common.url")}</TableHead>
                 <TableHead>{t("settings.webhooks.events.title")}</TableHead>
+                <TableHead>{t("settings.webhooks.status")}</TableHead>
                 <TableHead>{t("settings.webhooks.auth_token")}</TableHead>
                 <TableHead>
                   <span className="sr-only">{t("common.actions")}</span>
@@ -662,6 +795,7 @@ export default function WebhookSettings() {
           </Table>
         </SettingsSection>
       )}
+      {webhooks && webhooks.webhooks.length > 0 && <DeliveryHistory />}
     </SettingsPage>
   );
 }

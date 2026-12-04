@@ -784,8 +784,50 @@ export const webhooksTable = sqliteTable(
       .notNull()
       .$type<("created" | "edited" | "crawled" | "ai tagged" | "deleted")[]>(),
     token: text("token"),
+    enabled: integer("enabled", { mode: "boolean" })
+      .notNull()
+      .default(true),
   },
   (bl) => [index("webhooks_userId_idx").on(bl.userId)],
+);
+
+// One row per (webhook, bookmark event). The payload is written when the event
+// happens and never re-read from the bookmark, so retries deliver the same body.
+// The row id is the stable delivery identity sent to the receiver as `jobId`.
+export const webhookDeliveriesTable = sqliteTable(
+  "webhookDeliveries",
+  {
+    id: text("id")
+      .notNull()
+      .primaryKey()
+      .$defaultFn(() => createId()),
+    webhookId: text("webhookId")
+      .notNull()
+      .references(() => webhooksTable.id, { onDelete: "cascade" }),
+    bookmarkId: text("bookmarkId").notNull(),
+    operation: text("operation", {
+      enum: ["created", "edited", "crawled", "ai tagged", "deleted"],
+    }).notNull(),
+    // The exact JSON body that was (or will be) sent. Stored as text so retries
+    // can't accidentally pick up newer bookmark fields.
+    payload: text("payload").notNull(),
+    status: text("status", {
+      enum: ["pending", "delivered", "failed", "cancelled"],
+    })
+      .notNull()
+      .default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    lastError: text("lastError"),
+    createdAt: createdAtField(),
+    updatedAt: createdAtField("updatedAt"),
+  },
+  (bl) => [
+    index("webhookDeliveries_webhookId_createdAt_idx").on(
+      bl.webhookId,
+      bl.createdAt,
+    ),
+    index("webhookDeliveries_bookmarkId_idx").on(bl.bookmarkId),
+  ],
 );
 
 export const rssFeedImportsTable = sqliteTable(
@@ -1284,12 +1326,23 @@ export const listInvitationsRelations = relations(
   }),
 );
 
-export const webhooksRelations = relations(webhooksTable, ({ one }) => ({
+export const webhooksRelations = relations(webhooksTable, ({ one, many }) => ({
   user: one(users, {
     fields: [webhooksTable.userId],
     references: [users.id],
   }),
+  deliveries: many(webhookDeliveriesTable),
 }));
+
+export const webhookDeliveriesRelations = relations(
+  webhookDeliveriesTable,
+  ({ one }) => ({
+    webhook: one(webhooksTable, {
+      fields: [webhookDeliveriesTable.webhookId],
+      references: [webhooksTable.id],
+    }),
+  }),
+);
 
 export const ruleEngineRulesRelations = relations(
   ruleEngineRulesTable,

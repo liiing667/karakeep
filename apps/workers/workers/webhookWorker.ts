@@ -11,6 +11,7 @@ import {
 import serverConfig from "@karakeep/shared/config";
 import logger from "@karakeep/shared/logger";
 import { DequeuedJob, getQueueClient } from "@karakeep/shared/queueing";
+import { WebhooksRepo } from "@karakeep/trpc/models/webhooks.repo";
 
 import { workerStatsCounter } from "../metrics";
 import { fetchWithProxy } from "../network";
@@ -84,10 +85,127 @@ function canDeliverWebhookWithoutBookmark(
   return operation === "deleted";
 }
 
-async function runWebhook(job: DequeuedJob<ZWebhookRequest>) {
-  const jobId = job.id;
-  const webhookTimeoutSec = serverConfig.webhook.timeoutSec;
+async function deliverWebhook(
+  jobId: string,
+  url: string,
+  token: string | null,
+  body: string,
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const response = await fetchWithProxy(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token
+          ? {
+              Authorization: `Bearer ${token}`,
+            }
+          : {}),
+      },
+      body,
+      signal: AbortSignal.timeout(serverConfig.webhook.timeoutSec * 1000),
+    });
 
+    if (!response.ok) {
+      const error = `HTTP ${response.status}`;
+      logger.error(`Webhook call to ${url} failed with status: ${response.status}`);
+      return { success: false, error };
+    }
+    logger.info(`[webhook][${jobId}] Webhook to ${url} call succeeded`);
+    return { success: true };
+  } catch (error) {
+    logger.error(`[webhook][${jobId}] Webhook to ${url} call failed: ${error}`);
+    return { success: false, error: String(error) };
+  }
+}
+
+async function runStoredDelivery(deliveryId: string) {
+  const repo = new WebhooksRepo(db);
+  const delivery = await repo.getDelivery(deliveryId);
+  if (!delivery) {
+    logger.info(
+      `[webhook][${deliveryId}] Delivery row no longer exists. Skipping webhook`,
+    );
+    return;
+  }
+  if (delivery.status !== "pending") {
+    logger.info(
+      `[webhook][${deliveryId}] Delivery is already ${delivery.status}. Skipping webhook`,
+    );
+    return;
+  }
+
+  const webhook = await repo.get(delivery.webhookId);
+  if (!webhook) {
+    await repo.updateDelivery(deliveryId, {
+      status: "cancelled",
+      lastError: "Webhook no longer exists",
+    });
+    logger.info(
+      `[webhook][${deliveryId}] Webhook no longer exists. Cancelling delivery`,
+    );
+    return;
+  }
+
+  const maxAttempts = serverConfig.webhook.retryTimes + 1;
+  let attempts = delivery.attempts;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // Re-read both rows before every attempt: disabling or deleting a webhook
+    // must stop deliveries that were queued earlier, even mid-retry.
+    const currentDelivery = await repo.getDelivery(deliveryId);
+    const currentWebhook = await repo.get(delivery.webhookId);
+    if (!currentDelivery || currentDelivery.status !== "pending") {
+      if (currentDelivery) {
+        logger.info(
+          `[webhook][${deliveryId}] Delivery became ${currentDelivery.status} before attempt ${attempt}. Stopping`,
+        );
+      }
+      return;
+    }
+    if (!currentWebhook || !currentWebhook.enabled) {
+      await repo.updateDelivery(deliveryId, {
+        status: "cancelled",
+        lastError: "Webhook disabled",
+      });
+      logger.info(
+        `[webhook][${deliveryId}] Webhook is disabled. Cancelling delivery`,
+      );
+      return;
+    }
+
+    const result = await deliverWebhook(
+      deliveryId,
+      currentWebhook.url,
+      currentWebhook.token,
+      currentDelivery.payload,
+    );
+    attempts++;
+
+    if (result.success) {
+      await repo.updateDelivery(deliveryId, {
+        status: "delivered",
+        attempts,
+        lastError: null,
+      });
+      return;
+    }
+
+    await repo.updateDelivery(deliveryId, {
+      attempts,
+      lastError: result.error ?? "Delivery failed",
+      ...(attempt === maxAttempts ? { status: "failed" as const } : {}),
+    });
+    if (attempt < maxAttempts) {
+      logger.info(
+        `[webhook][${deliveryId}] Retrying webhook call to ${currentWebhook.url}, attempt ${attempt + 1}`,
+      );
+    }
+  }
+}
+
+async function runLegacyWebhook(job: DequeuedJob<ZWebhookRequest>) {
+  const jobId = job.id;
   const { bookmarkId, operation } = job.data;
   addLogFields<"webhookWorker.run">({
     "bookmark.id": bookmarkId,
@@ -116,7 +234,7 @@ async function runWebhook(job: DequeuedJob<ZWebhookRequest>) {
   );
 
   const matchingWebhooks = webhooks.filter((w) =>
-    w.events.includes(job.data.operation),
+    w.enabled && w.events.includes(job.data.operation),
   );
   addLogFields<"webhookWorker.run">({
     "webhook.matching_count": matchingWebhooks.length,
@@ -132,41 +250,20 @@ async function runWebhook(job: DequeuedJob<ZWebhookRequest>) {
       let success = false;
 
       while (attempt < maxAttempts && !success) {
-        try {
-          const response = await fetchWithProxy(url, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              ...(webhookToken
-                ? {
-                    Authorization: `Bearer ${webhookToken}`,
-                  }
-                : {}),
-            },
-            body: JSON.stringify({
-              jobId,
-              bookmarkId,
-              userId,
-              url: bookmark?.link ? bookmark.link.url : undefined,
-              type: bookmark?.type,
-              operation: job.data.operation,
-            }),
-            signal: AbortSignal.timeout(webhookTimeoutSec * 1000),
-          });
-
-          if (!response.ok) {
-            logger.error(
-              `Webhook call to ${url} failed with status: ${response.status}`,
-            );
-          } else {
-            logger.info(`[webhook][${jobId}] Webhook to ${url} call succeeded`);
-            success = true;
-          }
-        } catch (error) {
-          logger.error(
-            `[webhook][${jobId}] Webhook to ${url} call failed: ${error}`,
-          );
-        }
+        const result = await deliverWebhook(
+          jobId,
+          url,
+          webhookToken,
+          JSON.stringify({
+            jobId,
+            bookmarkId,
+            userId,
+            url: bookmark?.link ? bookmark.link.url : undefined,
+            type: bookmark?.type,
+            operation: job.data.operation,
+          }),
+        );
+        success = result.success;
         attempt++;
         if (!success && attempt < maxAttempts) {
           logger.info(
@@ -183,4 +280,13 @@ async function runWebhook(job: DequeuedJob<ZWebhookRequest>) {
     "webhook.delivered_count": deliveredCount,
     "webhook.failed_count": matchingWebhooks.length - deliveredCount,
   });
+}
+
+async function runWebhook(job: DequeuedJob<ZWebhookRequest>) {
+  const deliveryId = job.data.deliveryId;
+  if (!deliveryId) {
+    // Jobs queued before stored deliveries existed.
+    return await runLegacyWebhook(job);
+  }
+  return await runStoredDelivery(deliveryId);
 }

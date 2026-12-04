@@ -446,7 +446,24 @@
       "token_not_set": "Not set",
       "create_webhook_submit": "Create webhook",
       "auth_token_description": "If set, every request includes the header Authorization: Bearer <token>.",
-      "payload_example": "Example request body"
+      "payload_example": "Example request body",
+      "status": "Status",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "enable_webhook": "Enable webhook",
+      "disable_webhook": "Disable webhook",
+      "delivery_history": "Delivery history",
+      "delivery_history_description": "The latest events sent to your webhooks.",
+      "no_deliveries": "No deliveries yet",
+      "delivery_status": {
+        "pending": "Pending",
+        "delivered": "Delivered",
+        "failed": "Failed",
+        "cancelled": "Cancelled"
+      },
+      "delivery_attempts": "Attempts",
+      "delivery_time": "Time",
+      "delivery_bookmark": "Bookmark"
     },
     "import": {
       "import_export": "Import / export",

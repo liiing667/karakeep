@@ -5,6 +5,7 @@ import { webhooksTable } from "@karakeep/db/schema";
 import {
   zNewWebhookSchema,
   zUpdateWebhookSchema,
+  zWebhookDeliverySchema,
   zWebhookSchema,
 } from "@karakeep/shared/types/webhooks";
 
@@ -76,6 +77,16 @@ export const webhooksAppRouter = router({
     .query(async ({ ctx }) => {
       const webhooks = await ctx.webhooksService.getAll(ctx.actor);
       return { webhooks: webhooks.map(toPublicWebhook) };
+    }),
+  deliveries: webhooksProcedure
+    .input(z.object({ limit: z.number().int().min(1).max(100).default(50) }))
+    .output(z.object({ deliveries: z.array(zWebhookDeliverySchema) }))
+    .query(async ({ input, ctx }) => {
+      const deliveries = await ctx.webhooksService.getDeliveries(
+        ctx.actor,
+        input.limit,
+      );
+      return { deliveries };
     }),
   delete: webhooksProcedure
     .input(z.object({ webhookId: z.string() }))

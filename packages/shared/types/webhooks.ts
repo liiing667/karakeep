@@ -16,6 +16,7 @@ export const zWebhookSchema = z.object({
   id: z.string(),
   url: z.string().url(),
   events: z.array(zWebhookEventSchema),
+  enabled: z.boolean(),
   hasToken: z.boolean(),
   createdAt: z.date(),
 });
@@ -33,4 +34,30 @@ export const zUpdateWebhookSchema = z.object({
   url: z.string().max(MAX_WEBHOOK_URL_LENGTH).url().optional(),
   events: z.array(zWebhookEventSchema).min(1).optional(),
   token: z.string().max(MAX_WEBHOOK_TOKEN_LENGTH).nullish(),
+  enabled: z.boolean().optional(),
 });
+
+export const zWebhookDeliveryStatusSchema = z.enum([
+  "pending",
+  "delivered",
+  "failed",
+  "cancelled",
+]);
+export type ZWebhookDeliveryStatus = z.infer<
+  typeof zWebhookDeliveryStatusSchema
+>;
+
+export const zWebhookDeliverySchema = z.object({
+  id: z.string(),
+  webhookId: z.string(),
+  webhookUrl: z.string(),
+  bookmarkId: z.string(),
+  operation: zWebhookEventSchema,
+  status: zWebhookDeliveryStatusSchema,
+  attempts: z.number(),
+  lastError: z.string().nullable(),
+  createdAt: z.date(),
+  updatedAt: z.date(),
+});
+
+export type ZWebhookDelivery = z.infer<typeof zWebhookDeliverySchema>;
