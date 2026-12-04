@@ -14,10 +14,11 @@ import {
   TooltipPortal,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useBookmarkSearchState } from "@/lib/hooks/bookmark-search";
+import {
+  useBookmarkSearchState,
+  useDoBookmarkSearch,
+} from "@/lib/hooks/bookmark-search";
 import { useTranslation } from "@/lib/i18n/client";
-import { useInSearchPageStore } from "@/lib/store/useInSearchPageStore";
-import { useSortOrderStore } from "@/lib/store/useSortOrderStore";
 import { useSortOrder } from "@/lib/userLocalSettings/bookmarksLayout";
 import { updateSortOrder } from "@/lib/userLocalSettings/userLocalSettings";
 import { Check, ListFilter, SortAsc, SortDesc } from "lucide-react";
@@ -26,8 +27,12 @@ import type { ZSortOrder } from "@karakeep/shared/types/bookmarks";
 
 export default function SortOrderToggle() {
   const { t } = useTranslation();
-  const isInSearchPage = useInSearchPageStore((state) => state.inSearchPage);
   const { effectiveSearchMode } = useBookmarkSearchState();
+  const {
+    isInSearchPage,
+    sortOrder: searchSortOrder,
+    setSearchSortOrder,
+  } = useDoBookmarkSearch();
 
   // Outside search, the order is the persisted user local setting. Updating it
   // re-renders the page on the server, which refetches the bookmarks in the
@@ -37,17 +42,15 @@ export default function SortOrderToggle() {
     useOptimistic(savedSortOrder);
   const [, startTransition] = useTransition();
 
-  // Search has its own transient order, which defaults to relevance (see
-  // apps/web/app/dashboard/search/page.tsx).
-  const { sortOrder: searchSortOrder, setSortOrder: setSearchSortOrder } =
-    useSortOrderStore();
-
   const currentSort = isInSearchPage
     ? searchSortOrder
     : optimisticSavedSortOrder;
 
   const handleSortOrderChange = (nextSortOrder: ZSortOrder) => {
     if (isInSearchPage) {
+      // The search order lives in the URL (`sort`), so a refresh or a second
+      // window reproduces the same ordering and the change bumps the search
+      // generation.
       setSearchSortOrder(nextSortOrder);
       return;
     }

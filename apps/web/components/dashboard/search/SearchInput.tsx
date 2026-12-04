@@ -173,11 +173,14 @@ const SearchInput = React.forwardRef<
   useFocusSearchOnKeyPress(inputRef, value, setValue, setIsPopoverOpen);
   useImperativeHandle(ref, () => inputRef.current!);
 
+  // The input is a draft of the URL query. While on the search page, adopt the
+  // committed URL query (initial load, refresh, back/forward and history
+  // selection all flow through it); typing commits the same value back through
+  // the debounced navigation, so this never fights the caret. Off the search
+  // page the box is cleared.
   useEffect(() => {
-    if (!isInSearchPage) {
-      setValue("");
-    }
-  }, [isInSearchPage]);
+    setValue(isInSearchPage ? searchQuery : "");
+  }, [isInSearchPage, searchQuery]);
 
   const handleFocus = useCallback(() => {
     setIsPopoverOpen(true);

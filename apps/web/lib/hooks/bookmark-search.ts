@@ -1,93 +1,109 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useClientConfig } from "@/lib/clientConfig";
-import { useSortOrderStore } from "@/lib/store/useSortOrderStore";
 import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
 
-import type { ZBookmarkSearchMode } from "@karakeep/shared/types/bookmarks";
+import type {
+  ZBookmarkSearchMode,
+  ZSortOrder,
+} from "@karakeep/shared/types/bookmarks";
 import { useTRPC } from "@karakeep/shared-react/trpc";
 import { parseSearchQuery } from "@karakeep/shared/searchQueryParser";
 
 import { useInSearchPageStore } from "../store/useInSearchPageStore";
+import {
+  buildSearchHref,
+  parseSearchUrlState,
+  resolveSearchRequest,
+  SearchGeneration,
+  type SearchUrlState,
+} from "./search-generation";
 
-const DEFAULT_SEARCH_MODE: ZBookmarkSearchMode = "fts";
+const SEARCH_DEBOUNCE_MS = 10;
 
-function parseSearchMode(value: string | null): ZBookmarkSearchMode {
-  if (value === "semantic" || value === "hybrid") {
-    return value;
-  }
-  return DEFAULT_SEARCH_MODE;
-}
-
-function buildSearchHref(query: string, mode: ZBookmarkSearchMode) {
-  const params = new URLSearchParams();
-  if (query) {
-    params.set("q", query);
-  }
-  if (mode !== DEFAULT_SEARCH_MODE) {
-    params.set("mode", mode);
-  }
-  const queryString = params.toString();
-  return `/dashboard/search${queryString ? `?${queryString}` : ""}`;
-}
-
+/**
+ * The committed search state for the current query generation.
+ *
+ * The URL (`q`, `mode`, `sort`) is the source of truth. While the search page
+ * is active the URL state is adopted directly. When an intercepting route
+ * (e.g. the bookmark preview modal) changes the path away from
+ * `/dashboard/search`, the last search state is frozen so the background search
+ * page and the header search box keep their query instead of resetting.
+ */
 export function useBookmarkSearchState() {
   const { semanticSearchEnabled } = useClientConfig().search;
   const searchParams = useSearchParams();
-  const searchQuery = searchParams.get("q") ?? "";
-  const searchMode = parseSearchMode(searchParams.get("mode"));
   const pathname = usePathname();
-  const lastSearch = useRef({ searchQuery, searchMode });
 
-  // Only update the effective search state when on the search page.
-  // This prevents the query or mode from resetting when intercepting routes
-  // change the URL (e.g., opening a bookmark preview dialog).
-  if (pathname.startsWith("/dashboard/search")) {
-    lastSearch.current = { searchQuery, searchMode };
-  }
-
-  const effectiveSearch = lastSearch.current;
-  const parsed = useMemo(
-    () => parseSearchQuery(effectiveSearch.searchQuery),
-    [effectiveSearch.searchQuery],
+  const urlState = useMemo(
+    () => parseSearchUrlState(searchParams),
+    [searchParams],
   );
-  const selectedSearchMode = semanticSearchEnabled
-    ? effectiveSearch.searchMode
-    : DEFAULT_SEARCH_MODE;
+  const committedStateRef = useRef<SearchUrlState>(urlState);
+  if (pathname.startsWith("/dashboard/search")) {
+    committedStateRef.current = urlState;
+  }
+  const searchState = committedStateRef.current;
 
-  // A query with no text (e.g. one made up entirely of qualifiers like
-  // `is:fav`) has nothing to embed, so it can only be served by full-text
-  // search. Keep the selected mode around for the UI, but search with fts.
+  // One epoch per distinct committed URL state. The same coordinator instance
+  // is reused across renders of this hook; callers (the query hook) tag their
+  // requests with the generation.
+  const generationRef = useRef<SearchGeneration | null>(null);
+  if (generationRef.current === null) {
+    generationRef.current = new SearchGeneration();
+  }
+  const generation = generationRef.current.adopt(searchState);
+
+  const parsed = useMemo(
+    () => parseSearchQuery(searchState.query),
+    [searchState.query],
+  );
   const hasQueryText = parsed.text.trim().length > 0;
 
+  const { selectedMode, effectiveMode, sortOrder } = resolveSearchRequest(
+    searchState,
+    { semanticSearchEnabled, hasQueryText },
+  );
+
   return {
-    searchQuery: effectiveSearch.searchQuery,
-    searchMode: selectedSearchMode,
-    effectiveSearchMode: hasQueryText
-      ? selectedSearchMode
-      : DEFAULT_SEARCH_MODE,
+    searchQuery: searchState.query,
+    /** Mode shown by the selector (feature-gated), including vector modes. */
+    searchMode: selectedMode,
+    /** Sort stored in the URL (the keyword-mode preference). */
+    urlSortOrder: searchState.sortOrder,
+    /** Sort sent to the API (relevance for vector modes). */
+    sortOrder,
+    effectiveSearchMode: effectiveMode,
     parsedSearchQuery: parsed,
+    generation,
   };
 }
 
 export function useDoBookmarkSearch() {
   const router = useRouter();
-  const { searchQuery, searchMode } = useBookmarkSearchState();
+  const searchParams = useSearchParams();
+  const { searchQuery, searchMode, urlSortOrder } = useBookmarkSearchState();
   const isInSearchPage = useInSearchPageStore((val) => val.inSearchPage);
-  const timeoutId = useRef<ReturnType<typeof setTimeout>>(null);
+  const timeoutId = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Always merge navigation patches over the latest URL params so a query
+  // commit never wipes the mode/sort chosen by another control (and vice
+  // versa), even when a debounced timer from the search input is still pending.
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
 
   useEffect(() => {
     return () => {
-      if (!timeoutId.current) {
-        return;
+      if (timeoutId.current) {
+        clearTimeout(timeoutId.current);
       }
-      clearTimeout(timeoutId.current);
     };
   }, []);
 
   const navigateToSearch = useCallback(
-    (query: string, mode: ZBookmarkSearchMode) => {
-      router.replace(buildSearchHref(query, mode));
+    (patch: Partial<SearchUrlState>) => {
+      const current = parseSearchUrlState(searchParamsRef.current);
+      router.replace(buildSearchHref({ ...current, ...patch }));
     },
     [router],
   );
@@ -95,9 +111,9 @@ export function useDoBookmarkSearch() {
   const doSearch = useCallback(
     (val: string) => {
       timeoutId.current = null;
-      navigateToSearch(val, searchMode);
+      navigateToSearch({ query: val });
     },
-    [navigateToSearch, searchMode],
+    [navigateToSearch],
   );
 
   const debounceSearch = useCallback(
@@ -107,38 +123,68 @@ export function useDoBookmarkSearch() {
       }
       timeoutId.current = setTimeout(() => {
         doSearch(val);
-      }, 10);
+      }, SEARCH_DEBOUNCE_MS);
     },
     [doSearch],
   );
 
   const setSearchMode = useCallback(
-    (mode: ZBookmarkSearchMode, query = searchQuery) => {
+    (mode: ZBookmarkSearchMode, query?: string) => {
       if (timeoutId.current) {
         clearTimeout(timeoutId.current);
         timeoutId.current = null;
       }
-      navigateToSearch(query, mode);
+      navigateToSearch({ mode, ...(query !== undefined ? { query } : {}) });
     },
-    [navigateToSearch, searchQuery],
+    [navigateToSearch],
+  );
+
+  const setSearchSortOrder = useCallback(
+    (sortOrder: ZSortOrder) => {
+      if (timeoutId.current) {
+        clearTimeout(timeoutId.current);
+        timeoutId.current = null;
+      }
+      navigateToSearch({ sortOrder });
+    },
+    [navigateToSearch],
   );
 
   return {
     doSearch,
     debounceSearch,
     setSearchMode,
+    setSearchSortOrder,
     searchQuery,
     searchMode,
+    sortOrder: urlSortOrder,
     isInSearchPage,
   };
 }
 
 export function useBookmarkSearch() {
   const api = useTRPC();
-  const { searchQuery, effectiveSearchMode } = useBookmarkSearchState();
-  const sortOrder = useSortOrderStore((state) => state.sortOrder);
-  const effectiveSortOrder =
-    effectiveSearchMode === "fts" ? sortOrder : ("relevance" as const);
+  const { searchQuery, effectiveSearchMode, sortOrder, generation } =
+    useBookmarkSearchState();
+
+  const input = useMemo(
+    () => ({
+      text: searchQuery,
+      searchMode: effectiveSearchMode,
+      sortOrder,
+    }),
+    [searchQuery, effectiveSearchMode, sortOrder],
+  );
+
+  const searchQueryOptions = api.bookmarks.searchBookmarks.infiniteQueryOptions(
+    input,
+    {
+      placeholderData: keepPreviousData,
+      gcTime: 0,
+      initialCursor: null,
+      getNextPageParam: (lastPage) => lastPage.nextCursor,
+    },
+  );
 
   const {
     data,
@@ -148,21 +194,14 @@ export function useBookmarkSearch() {
     hasNextPage,
     fetchNextPage,
     isFetchingNextPage,
-  } = useInfiniteQuery(
-    api.bookmarks.searchBookmarks.infiniteQueryOptions(
-      {
-        text: searchQuery,
-        searchMode: effectiveSearchMode,
-        sortOrder: effectiveSortOrder,
-      },
-      {
-        placeholderData: keepPreviousData,
-        gcTime: 0,
-        initialCursor: null,
-        getNextPageParam: (lastPage) => lastPage.nextCursor,
-      },
-    ),
-  );
+  } = useInfiniteQuery({
+    ...searchQueryOptions,
+    // Tag the cache entry with the committed generation. The tRPC key keeps
+    // its `bookmarks.searchBookmarks` prefix (so bookmark mutations still
+    // invalidate it via `pathFilter()`), while the generation suffix makes
+    // every URL state transition a distinct query epoch.
+    queryKey: [...searchQueryOptions.queryKey, `generation:${generation}`],
+  });
 
   return {
     error,
