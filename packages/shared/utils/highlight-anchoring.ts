@@ -11,6 +11,8 @@
  * occurrences. Offsets are then only a hint.
  */
 
+import { htmlToTextContent } from "./htmlText";
+
 /** Number of characters of context stored on each side of a highlight. */
 export const HIGHLIGHT_CONTEXT_LENGTH = 32;
 
@@ -152,6 +154,19 @@ export function resolveHighlightRange(
   anchor: HighlightAnchor,
 ): ResolvedHighlightRange | null {
   return createHighlightResolver(fullText)(anchor);
+}
+
+/**
+ * Resolves a highlight against a freshly crawled HTML body instead of the
+ * text the reader rendered it in. Used when an offline highlight is uploaded
+ * after the article has been recrawled: storing offsets from the old version
+ * would leave the server-side anchor pointing at the wrong paragraph.
+ */
+export function resolveHighlightRangeInHtml(
+  htmlContent: string,
+  anchor: HighlightAnchor,
+): ResolvedHighlightRange | null {
+  return resolveHighlightRange(htmlToTextContent(htmlContent), anchor);
 }
 
 /**

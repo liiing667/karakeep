@@ -36,23 +36,25 @@ import {
   getOfflineLibraryScope,
   useOfflineArticleContent,
 } from "@/lib/offlineLibrary";
+import {
+  createOfflineHighlight,
+  deleteOfflineHighlight,
+  mergeHighlights,
+  updateOfflineHighlight,
+  useOfflineHighlightRecords,
+} from "@/lib/offlineHighlights";
+import {
+  saveOfflineReadingProgress,
+  useOfflineReadingProgress,
+} from "@/lib/offlineReadingProgress";
 import { useReaderSettings, WEBVIEW_FONT_FAMILIES } from "@/lib/readerSettings";
 import { READABLE_CONTENT_MAX_WIDTH } from "@/lib/responsive";
 import useAppSettings from "@/lib/settings";
-import {
-  useCommonActions,
-  useCommonStrings,
-  useTranslation,
-} from "@/lib/i18n/hooks";
+import { useCommonActions, useTranslation } from "@/lib/i18n/hooks";
 import { useColorScheme } from "@/lib/useColorScheme";
 import { useQuery } from "@tanstack/react-query";
 import { BookOpen, X } from "lucide-react-native";
 
-import {
-  useCreateHighlight,
-  useDeleteHighlight,
-  useUpdateHighlight,
-} from "@karakeep/shared-react/hooks/highlights";
 import { useReadingProgress } from "@karakeep/shared-react/hooks/reading-progress";
 import { useTRPC } from "@karakeep/shared-react/trpc";
 import { BookmarkTypes, ZBookmark } from "@karakeep/shared/types/bookmarks";
@@ -158,10 +160,13 @@ export function BookmarkLinkReaderPreview({
   const { settings: readerSettings } = useReaderSettings();
   const { settings } = useAppSettings();
   const api = useTRPC();
-  const offlineHtmlContent = useOfflineArticleContent(
-    getOfflineLibraryScope(settings),
+  const scope = getOfflineLibraryScope(settings);
+  const offlineHtmlContent = useOfflineArticleContent(scope, bookmark.id);
+  const offlineHighlightRecords = useOfflineHighlightRecords(
+    scope,
     bookmark.id,
   );
+  const offlineReadingProgress = useOfflineReadingProgress(scope, bookmark.id);
 
   const {
     data: bookmarkWithContent,
@@ -196,21 +201,13 @@ export function BookmarkLinkReaderPreview({
       bookmarkId: bookmark.id,
     }),
   );
+  const displayedHighlights = useMemo(
+    () =>
+      mergeHighlights(highlights?.highlights ?? [], offlineHighlightRecords),
+    [highlights?.highlights, offlineHighlightRecords],
+  );
 
   const { toast } = useToast();
-  const { somethingWentWrong } = useCommonStrings();
-  // Closing the dock and selecting again retries.
-  const { mutate: createHighlight } = useCreateHighlight({
-    onError: () =>
-      toast({
-        message: somethingWentWrong,
-        variant: "destructive",
-        showProgress: false,
-      }),
-  });
-  const { mutate: updateHighlight } = useUpdateHighlight();
-  const { mutate: deleteHighlight } = useDeleteHighlight();
-
   const {
     showBanner,
     bannerPercent,
@@ -223,6 +220,11 @@ export function BookmarkLinkReaderPreview({
     onScrollPositionChange,
   } = useReadingProgress({
     bookmarkId: bookmark.id,
+    localPosition: offlineReadingProgress,
+    persistPosition: (position) => {
+      saveOfflineReadingProgress(scope, bookmark.id, position);
+    },
+    remoteSave: false,
   });
 
   // Leaving the reader tears down its web view before it can report back, so
@@ -351,7 +353,7 @@ export function BookmarkLinkReaderPreview({
         htmlContent={displayedBookmarkWithContent.content.htmlContent ?? ""}
         contentStyle={contentStyle}
         isDark={isDark}
-        highlights={highlights?.highlights ?? []}
+        highlights={displayedHighlights}
         readingProgressOffset={readingProgressOffset}
         readingProgressAnchor={readingProgressAnchor}
         // Coming from a highlight, the highlight decides where to open.
@@ -380,25 +382,28 @@ export function BookmarkLinkReaderPreview({
         }}
         onLinkPress={handleLinkPress}
         onImagePress={handleImagePress}
-        onHighlight={(h) =>
-          createHighlight({
+        onHighlight={(h) => {
+          createOfflineHighlight(scope, {
+            bookmarkId: bookmark.id,
             startOffset: h.startOffset,
             endOffset: h.endOffset,
             color: h.color,
-            bookmarkId: bookmark.id,
             text: h.text,
             prefix: h.prefix ?? null,
             suffix: h.suffix ?? null,
             note: h.note ?? null,
-          })
-        }
-        onUpdateHighlight={(h) =>
-          updateHighlight({
-            highlightId: h.id,
-            color: h.color,
-            note: h.note,
-          })
-        }
+            articleVersion:
+              bookmark.content.type === BookmarkTypes.LINK
+                ? (bookmark.content.crawledAt?.getTime() ?? null)
+                : null,
+          });
+        }}
+        onUpdateHighlight={(h) => {
+          updateOfflineHighlight(scope, {
+            ...h,
+            bookmarkId: bookmark.id,
+          });
+        }}
         onDeleteHighlight={(h) =>
           Alert.alert(
             t("highlights.delete_title"),
@@ -408,7 +413,9 @@ export function BookmarkLinkReaderPreview({
               {
                 text: t("bookmark_actions.delete"),
                 style: "destructive",
-                onPress: () => deleteHighlight({ highlightId: h.id }),
+                onPress: () => {
+                  deleteOfflineHighlight(scope, bookmark.id, h.id);
+                },
               },
             ],
           )
