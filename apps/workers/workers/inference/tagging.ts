@@ -30,6 +30,15 @@ import { buildTextPrompt } from "@karakeep/shared/prompts.server";
 import { DequeuedJob, EnqueueOptions } from "@karakeep/shared/queueing";
 import { RuleEngine } from "@karakeep/trpc/lib/ruleEngine";
 import { Bookmark } from "@karakeep/trpc/models/bookmarks";
+import {
+  completeAiTaggingBatch,
+  createAiTaggingBatch,
+  findAiTaggingBatchByJobId,
+  getAiTaggingBatch,
+  markAiTaggingBatchRunning,
+  mergeAiTagSuggestions,
+  recordAiTaggingBatchAttemptError,
+} from "@karakeep/trpc/models/aiTaggingBatch";
 import { WebhooksService } from "@karakeep/trpc/models/webhooks.service";
 
 import { getBookmarkDomain } from "../../network";
@@ -80,16 +89,6 @@ function parseJsonFromLLMResponse(response: string): unknown {
   }
 }
 
-function tagNormalizer() {
-  // This function needs to be in sync with the generated normalizedName column in bookmarkTags
-  function normalizeTag(tag: string) {
-    return tag.toLowerCase().replace(/[ \-_]/g, "");
-  }
-
-  return {
-    normalizeTag,
-  };
-}
 async function buildPrompt(
   bookmark: NonNullable<Awaited<ReturnType<typeof fetchBookmark>>>,
   tagStyle: ZTagStyle,
@@ -403,124 +402,13 @@ async function inferTags(
       "inference.total_tokens": response.totalTokens,
     });
 
-    return tags;
+    return { tags, totalTokens: response.totalTokens };
   } catch (e) {
     const responseSneak = response.response.substring(0, 20);
     throw new Error(
       `[inference][${jobId}] The model ignored our prompt and didn't respond with the expected JSON: ${JSON.stringify(e)}. Here's a sneak peak from the response: ${responseSneak}`,
     );
   }
-}
-
-async function connectTags(
-  bookmarkId: string,
-  inferredTags: string[],
-  userId: string,
-) {
-  if (inferredTags.length == 0) {
-    return;
-  }
-
-  // This transaction reads before writing, so reserve the writer slot before
-  // taking a WAL snapshot that another connection could invalidate.
-  const res = await db.transaction(
-    (tx) => {
-      // Attempt to match exiting tags with the new ones
-      const { matchedTagIds, notFoundTagNames } = (() => {
-        const { normalizeTag } = tagNormalizer();
-        const normalizedInferredTags = inferredTags.map((t) => ({
-          originalTag: t,
-          normalizedTag: normalizeTag(t),
-        }));
-
-        const matchedTags = tx.query.bookmarkTags
-          .findMany({
-            where: and(
-              eq(bookmarkTags.userId, userId),
-              inArray(
-                bookmarkTags.normalizedName,
-                normalizedInferredTags.map((t) => t.normalizedTag),
-              ),
-            ),
-          })
-          .sync();
-
-        const matchedTagIds = matchedTags.map((r) => r.id);
-        const notFoundTagNames = normalizedInferredTags
-          .filter(
-            (t) =>
-              !matchedTags.some(
-                (mt) => normalizeTag(mt.name) === t.normalizedTag,
-              ),
-          )
-          .map((t) => t.originalTag);
-
-        return { matchedTagIds, notFoundTagNames };
-      })();
-
-      // Create tags that didn't exist previously
-      let newTagIds: string[] = [];
-      if (notFoundTagNames.length > 0) {
-        newTagIds = tx
-          .insert(bookmarkTags)
-          .values(
-            notFoundTagNames.map((t) => ({
-              name: t,
-              userId,
-            })),
-          )
-          .onConflictDoNothing()
-          .returning()
-          .all()
-          .map((t) => t.id);
-      }
-
-      // Delete old AI tags
-      const detachedTags = tx
-        .delete(tagsOnBookmarks)
-        .where(
-          and(
-            eq(tagsOnBookmarks.attachedBy, "ai"),
-            eq(tagsOnBookmarks.bookmarkId, bookmarkId),
-          ),
-        )
-        .returning()
-        .all();
-
-      const allTagIds = new Set([...matchedTagIds, ...newTagIds]);
-
-      // Attach new ones
-      let attachedTags: { tagId: string; bookmarkId: string }[] = [];
-      if (allTagIds.size > 0) {
-        attachedTags = tx
-          .insert(tagsOnBookmarks)
-          .values(
-            [...allTagIds].map((tagId) => ({
-              tagId,
-              bookmarkId,
-              attachedBy: "ai" as const,
-            })),
-          )
-          .onConflictDoNothing()
-          .returning()
-          .all();
-      }
-
-      return { detachedTags, attachedTags };
-    },
-    { behavior: "immediate" },
-  );
-
-  await RuleEngine.triggerOnEvent(userId, bookmarkId, [
-    ...res.detachedTags.map((t) => ({
-      type: "tagRemoved" as const,
-      tagId: t.tagId,
-    })),
-    ...res.attachedTags.map((t) => ({
-      type: "tagAdded" as const,
-      tagId: t.tagId,
-    })),
-  ]);
 }
 
 async function fetchBookmark(linkId: string) {
@@ -657,7 +545,12 @@ export async function runTagging(
     },
   });
 
-  if (userSettings?.autoTaggingEnabled === false) {
+  // The user-level switch controls *automatic* tagging (bookmark creation,
+  // crawls, embeddings). An explicit manual re-tag or a batch retry is a
+  // direct user request and must run even when auto-tagging is switched off.
+  const isExplicitRun =
+    job.data.trigger === "manual" || job.data.trigger === "retry";
+  if (userSettings?.autoTaggingEnabled === false && !isExplicitRun) {
     logger.debug(
       `[inference][${jobId}] Skipping tagging job for bookmark with id "${bookmarkId}" because user has disabled auto-tagging.`,
     );
@@ -697,7 +590,7 @@ export async function runTagging(
     `[inference][${jobId}] Starting an inference job for bookmark with id "${bookmark.id}"`,
   );
 
-  const tags = await inferTags(
+  const inferenceResult = await inferTags(
     jobId,
     bookmark,
     inferenceClient,
@@ -708,14 +601,73 @@ export async function runTagging(
     potentialRelevantTags,
   );
 
-  if (tags === null) {
+  // Resolve the batch record for this run. User-facing retries pre-create the
+  // batch and pass its id; jobs enqueued by the creation/crawl/embedding paths
+  // create an "auto" batch here. Queue retries share the stable job id and
+  // converge on the same batch record.
+  let batch = job.data.batchId
+    ? await getAiTaggingBatch(db, job.data.batchId)
+    : await findAiTaggingBatchByJobId(db, job.id);
+  if (!batch) {
+    batch = await createAiTaggingBatch(db, {
+      userId: bookmark.userId,
+      bookmarkId,
+      trigger: job.data.trigger ?? "auto",
+      retryOfBatchId: job.data.retryOfBatchId ?? null,
+    });
+  }
+  await markAiTaggingBatchRunning(db, batch.id, {
+    jobId: job.id,
+    attempt: job.runNumber,
+  });
+
+  if (inferenceResult === null) {
     logger.info(
       `[inference][${jobId}] Skipping tagging for bookmark "${bookmark.id}" due to missing content.`,
     );
+    await completeAiTaggingBatch(db, batch.id, {
+      suggestedTags: [],
+      appliedTagIds: [],
+    });
     return;
   }
 
-  await connectTags(bookmarkId, tags, bookmark.userId);
+  const tags = inferenceResult.tags;
+  const model =
+    bookmark.asset?.assetType === "image"
+      ? serverConfig.inference.imageModel
+      : serverConfig.inference.textModel;
+
+  try {
+    const mergeResult = mergeAiTagSuggestions(db, {
+      userId: bookmark.userId,
+      bookmarkId,
+      batchId: batch.id,
+      inferredTags: tags,
+    });
+
+    await RuleEngine.triggerOnEvent(
+      bookmark.userId,
+      bookmarkId,
+      mergeResult.tagAdded.map((t) => ({
+        type: "tagAdded" as const,
+        tagId: t.tagId,
+      })),
+    );
+
+    await completeAiTaggingBatch(db, batch.id, {
+      suggestedTags: tags,
+      appliedTagIds: mergeResult.appliedTagIds,
+      totalTokens: inferenceResult.totalTokens,
+      model,
+    });
+  } catch (e) {
+    // Record the failed attempt on the batch; the queue may still retry the
+    // job, and the worker's onError marks the batch failed permanently once
+    // the retries are exhausted.
+    await recordAiTaggingBatchAttemptError(db, batch.id, e);
+    throw e;
+  }
 
   // Propagate priority to child jobs
   const enqueueOpts: EnqueueOptions = {

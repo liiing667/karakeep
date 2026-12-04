@@ -7,6 +7,16 @@ export function normalizeTagName(raw: string): string {
   return raw.trim().replace(/^#+/, ""); // strip every leading #
 }
 
+/**
+ * Canonical key used to match inferred tag names against the generated
+ * `bookmarkTags.normalizedName` column. This must stay in sync with the
+ * generated column expression in `packages/db/schema.ts`
+ * (`lower(replace(replace(replace(name, ' ', ''), '-', ''), '_', ''))`).
+ */
+export function normalizeTagKey(tag: string): string {
+  return tag.toLowerCase().replace(/[ \-_]/g, "");
+}
+
 export type TagStyle = ZTagStyle;
 
 export function getTagStylePrompt(style: TagStyle): string {

@@ -19,6 +19,9 @@ export const zBookmarkTagSchema = z.object({
   id: z.string(),
   name: z.string(),
   attachedBy: zAttachedByEnumSchema,
+  // The AI batch that last supplied this tag (null for human tags and legacy
+  // AI rows written before batch tracking existed).
+  batchId: z.string().nullable().optional(),
 });
 export type ZBookmarkTags = z.infer<typeof zBookmarkTagSchema>;
 

@@ -1028,6 +1028,7 @@ export const adminAppRouter = router({
         {
           bookmarkId: input.bookmarkId,
           type: "tag",
+          trigger: "manual",
         },
         {
           priority: QueuePriority.Low,

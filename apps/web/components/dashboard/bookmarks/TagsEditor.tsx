@@ -40,6 +40,7 @@ export function TagsEditor({
   placeholder,
   variant = "field",
   addOnly = false,
+  aiTagSourceLabels,
 }: {
   tags: ZBookmarkTags[];
   onAttach: (tag: { tagName: string; tagId?: string }) => void;
@@ -58,6 +59,11 @@ export function TagsEditor({
    * picking a tag always adds it.
    */
   addOnly?: boolean;
+  /**
+   * Optional map from AI batch id to a human-readable source label (e.g.
+   * "AI tag from batch #3") used for the sparkle icon tooltip on AI chips.
+   */
+  aiTagSourceLabels?: Record<string, string>;
 }) {
   const api = useTRPC();
   const { t } = useTranslation();
@@ -364,14 +370,24 @@ export function TagsEditor({
   ) => (
     <div key={tag.id} className={chipClassName}>
       <div className="m-auto flex min-w-0 items-center gap-1">
-        {tag.attachedBy === "ai" && (
-          <Sparkles
-            className={cn(
-              "size-4 shrink-0",
-              variant === "inline" && "text-muted-foreground",
-            )}
-          />
-        )}
+        {tag.attachedBy === "ai" &&
+          (tag.batchId && aiTagSourceLabels?.[tag.batchId] ? (
+            <IconTooltip label={aiTagSourceLabels[tag.batchId]}>
+              <Sparkles
+                className={cn(
+                  "size-4 shrink-0",
+                  variant === "inline" && "text-muted-foreground",
+                )}
+              />
+            </IconTooltip>
+          ) : (
+            <Sparkles
+              className={cn(
+                "size-4 shrink-0",
+                variant === "inline" && "text-muted-foreground",
+              )}
+            />
+          ))}
         <span className="min-w-0 truncate">{tag.name}</span>
         {!isDisabled && (
           <IconTooltip label={t("tags.remove_named", { name: tag.name })}>

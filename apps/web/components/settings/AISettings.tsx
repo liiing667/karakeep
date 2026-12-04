@@ -70,6 +70,7 @@ import {
 } from "@/components/ui/empty";
 import { SaveBar } from "./SaveBar";
 import { SavedHint, useAutosavedSettings, useSavedField } from "./SavedHint";
+import { AiTaggingBatchesSection } from "./AiTaggingBatches";
 import {
   SettingsPage,
   SettingsRow,
@@ -942,6 +943,7 @@ export default function AISettings() {
       <TagStyleSelector />
       <CuratedTagsSelector />
       <TaggingRules />
+      <AiTaggingBatchesSection />
       <PromptDemo />
     </SettingsPage>
   );

@@ -131,6 +131,12 @@ export const zOpenAIRequestSchema = z.object({
   // search({vector}) without waiting for the vector to be indexed. Only set on
   // the embed -> tag path.
   embedding: z.array(z.number()).optional(),
+  // Batch tracking for tag jobs. When set, the worker records the run against
+  // this pre-created batch; when absent the worker creates an "auto" batch.
+  batchId: z.string().optional(),
+  trigger: z.enum(["auto", "manual", "retry"]).optional(),
+  // The batch this run retries (set together with trigger="retry").
+  retryOfBatchId: z.string().optional(),
 });
 export type ZOpenAIRequest = z.infer<typeof zOpenAIRequestSchema>;
 

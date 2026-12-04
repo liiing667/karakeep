@@ -388,6 +388,7 @@ export class Bookmark extends BareBookmark {
       id: t.tag.id,
       name: t.tag.name,
       attachedBy: t.attachedBy,
+      batchId: t.batchId ?? null,
     }));
 
     // Build assets list with signed URLs (exclude userUploaded)
@@ -718,6 +719,7 @@ export class Bookmark extends BareBookmark {
           acc[bookmarkId].tags.push({
             ...row.bookmarkTags,
             attachedBy: row.tagsOnBookmarks.attachedBy,
+            batchId: row.tagsOnBookmarks.batchId ?? null,
           });
         }
 

@@ -507,6 +507,73 @@ export const bookmarkAssets = sqliteTable("bookmarkAssets", {
   sourceUrl: text("sourceUrl"),
 });
 
+/**
+ * One AI tagging "batch" is a single model invocation (or one explicit retry
+ * chain step) for a bookmark. A batch records the tags the model suggested and
+ * whether they were merged onto the bookmark. Tag rows on `tagsOnBookmarks`
+ * carry the batch that last supplied them, so the bookmark detail and the AI
+ * settings page always agree on where a tag came from.
+ */
+export const aiTaggingBatches = sqliteTable(
+  "aiTaggingBatches",
+  {
+    id: text("id")
+      .notNull()
+      .primaryKey()
+      .$defaultFn(() => createId()),
+    userId: text("userId")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    bookmarkId: text("bookmarkId")
+      .notNull()
+      .references(() => bookmarks.id, { onDelete: "cascade" }),
+    // pending: enqueued but not picked up; running: worker is calling the model;
+    // success: suggestions merged; failed: the job exhausted its retries.
+    status: text("status", {
+      enum: ["pending", "running", "success", "failed"],
+    })
+      .notNull()
+      .default("pending"),
+    // auto: triggered by bookmark creation/crawl/embedding; manual: user asked
+    // for a re-tag from the bookmark; retry: user retried a previous batch.
+    trigger: text("trigger", { enum: ["auto", "manual", "retry"] })
+      .notNull()
+      .default("auto"),
+    // Queue attempt number (liteque runNumber) of the latest execution.
+    attempt: integer("attempt").notNull().default(1),
+    retryOfBatchId: text("retryOfBatchId").references(
+      () => aiTaggingBatches.id,
+      { onDelete: "set null" },
+    ),
+    // Tag names returned by the model for this batch, after trimming/# stripping.
+    suggestedTags: text("suggestedTags", { mode: "json" })
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    // Tag ids that this batch attached or re-affirmed as AI tags. Human tags
+    // whose name collides with a suggestion are never included here.
+    appliedTagIds: text("appliedTagIds", { mode: "json" })
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    error: text("error"),
+    totalTokens: integer("totalTokens"),
+    model: text("model"),
+    jobId: text("jobId"),
+    createdAt: createdAtField(),
+    startedAt: integer("startedAt", { mode: "timestamp" }),
+    completedAt: integer("completedAt", { mode: "timestamp" }),
+  },
+  (tb) => [
+    index("aiTaggingBatches_user_created_idx").on(tb.userId, tb.createdAt),
+    index("aiTaggingBatches_bookmark_created_idx").on(
+      tb.bookmarkId,
+      tb.createdAt,
+    ),
+    index("aiTaggingBatches_status_idx").on(tb.status),
+  ],
+);
+
 export const bookmarkTags = sqliteTable(
   "bookmarkTags",
   {
@@ -517,7 +584,7 @@ export const bookmarkTags = sqliteTable(
     name: text("name").notNull(),
     normalizedName: text("normalizedName").generatedAlwaysAs(
       (): SQL =>
-        // This function needs to be in sync with the tagNormalizer function in tagging.ts
+        // Keep in sync with normalizeTagKey in packages/shared/utils/tag.ts
         sql`lower(replace(replace(replace(${bookmarkTags.name}, ' ', ''), '-', ''), '_', ''))`,
       {
         mode: "virtual",
@@ -550,6 +617,11 @@ export const tagsOnBookmarks = sqliteTable(
       () => new Date(),
     ),
     attachedBy: text("attachedBy", { enum: ["ai", "human"] }).notNull(),
+    // The AI batch that last supplied this tag when attachedBy is "ai".
+    // Null for human tags and for rows written before batches existed.
+    batchId: text("batchId").references(() => aiTaggingBatches.id, {
+      onDelete: "set null",
+    }),
   },
   (tb) => [
     primaryKey({ columns: [tb.bookmarkId, tb.tagId] }),
@@ -1142,6 +1214,7 @@ export const importStagingBookmarks = sqliteTable(
 export const userRelations = relations(users, ({ many, one }) => ({
   tags: many(bookmarkTags),
   bookmarks: many(bookmarks),
+  aiTaggingBatches: many(aiTaggingBatches),
   webhooks: many(webhooksTable),
   rules: many(ruleEngineRulesTable),
   chatSessions: many(chatSessions),
@@ -1172,6 +1245,7 @@ export const bookmarkRelations = relations(bookmarks, ({ many, one }) => ({
     references: [bookmarkAssets.id],
   }),
   tagsOnBookmarks: many(tagsOnBookmarks),
+  aiTaggingBatches: many(aiTaggingBatches),
   bookmarksInLists: many(bookmarksInLists),
   assets: many(assets),
   rssFeeds: many(rssFeedImportsTable),
@@ -1207,6 +1281,30 @@ export const tagsOnBookmarksRelations = relations(
       fields: [tagsOnBookmarks.bookmarkId],
       references: [bookmarks.id],
     }),
+    batch: one(aiTaggingBatches, {
+      fields: [tagsOnBookmarks.batchId],
+      references: [aiTaggingBatches.id],
+    }),
+  }),
+);
+
+export const aiTaggingBatchesRelations = relations(
+  aiTaggingBatches,
+  ({ one, many }) => ({
+    user: one(users, {
+      fields: [aiTaggingBatches.userId],
+      references: [users.id],
+    }),
+    bookmark: one(bookmarks, {
+      fields: [aiTaggingBatches.bookmarkId],
+      references: [bookmarks.id],
+    }),
+    retryOf: one(aiTaggingBatches, {
+      fields: [aiTaggingBatches.retryOfBatchId],
+      references: [aiTaggingBatches.id],
+    }),
+    retries: many(aiTaggingBatches),
+    tagLinks: many(tagsOnBookmarks),
   }),
 );
 

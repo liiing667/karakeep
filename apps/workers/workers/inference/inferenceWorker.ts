@@ -15,8 +15,43 @@ import { DequeuedJob, getQueueClient } from "@karakeep/shared/queueing";
 
 import { workerStatsCounter } from "../../metrics";
 import { withWorkerEventLog, withWorkerTracing } from "../../workerTracing";
+import {
+  failAiTaggingBatch,
+  findAiTaggingBatchByJobId,
+  findLatestAiTaggingBatchForBookmark,
+  getAiTaggingBatch,
+} from "@karakeep/trpc/models/aiTaggingBatch";
 import { runSummarization, SummarizationOutcome } from "./summarize";
 import { runTagging } from "./tagging";
+
+async function markTaggingBatchFailed(
+  jobData: object | undefined,
+  jobId: string,
+  error: Error,
+) {
+  if (!jobData) {
+    return;
+  }
+  try {
+    const request = zOpenAIRequestSchema.safeParse(jobData);
+    if (!request.success || request.data.type !== "tag") {
+      return;
+    }
+    const batch =
+      (request.data.batchId
+        ? await getAiTaggingBatch(db, request.data.batchId)
+        : null) ??
+      (await findAiTaggingBatchByJobId(db, jobId)) ??
+      (await findLatestAiTaggingBatchForBookmark(db, request.data.bookmarkId));
+    if (batch && batch.status !== "success") {
+      await failAiTaggingBatch(db, batch.id, error);
+    }
+  } catch (e) {
+    logger.error(
+      `Something went wrong when marking the tagging batch failed: ${e}`,
+    );
+  }
+}
 
 async function attemptMarkStatus(
   jobData: object | undefined,
@@ -115,6 +150,7 @@ export class OpenAiWorker {
           if (job.numRetriesLeft == 0) {
             workerStatsCounter.labels("inference", "failed_permanent").inc();
             await attemptMarkStatus(job?.data, "failure");
+            await markTaggingBatchFailed(job?.data, job.id, job.error);
           }
         },
       },

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { BookmarkTagsEditor } from "@/components/dashboard/bookmarks/BookmarkTagsEditor";
+import { BookmarkAiTaggingPanel } from "@/components/dashboard/bookmarks/BookmarkAiTaggingPanel";
 import { useArchiveBookmarkWithUndo } from "@/components/dashboard/bookmarks/useArchiveBookmarkWithUndo";
 import SidebarSectionHeading from "@/components/shared/sidebar/SidebarSectionHeading";
 import { ActionButton } from "@/components/ui/action-button";
@@ -522,6 +523,7 @@ export default function BookmarkPreview({
           variant="inline"
         />
       </div>
+      {isOwner && <BookmarkAiTaggingPanel bookmarkId={bookmark.id} />}
       {isOwner && (
         <div className="flex flex-col gap-1.5">
           <SidebarSectionHeading>{t("common.lists")}</SidebarSectionHeading>

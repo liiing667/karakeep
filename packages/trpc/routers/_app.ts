@@ -1,4 +1,5 @@
 import { router } from "../index";
+import { aiTaggingAppRouter } from "./aiTagging";
 import { adminAppRouter } from "./admin";
 import { apiKeysAppRouter } from "./apiKeys";
 import { assetsAppRouter } from "./assets";
@@ -21,6 +22,7 @@ import { webhooksAppRouter } from "./webhooks";
 
 export const appRouter = router({
   bookmarks: bookmarksAppRouter,
+  aiTagging: aiTaggingAppRouter,
   apiKeys: apiKeysAppRouter,
   users: usersAppRouter,
   lists: listsAppRouter,
