@@ -24,7 +24,15 @@ async function request(
     signal = ctx.abortSignal,
   }: { html?: string; signal?: AbortSignal } = {},
 ): Promise<Response> {
-  const { jobId, bookmarkId, userId, runProxy, browserCrawlingEnabled } = ctx;
+  const {
+    jobId,
+    bookmarkId,
+    userId,
+    runProxy,
+    browserCrawlingEnabled,
+    crawlGeneration,
+    archiveGeneration,
+  } = ctx;
   return postToSandbox(
     endpoint,
     {
@@ -35,6 +43,8 @@ async function request(
         url: ctx.url,
         runProxy,
         browserCrawlingEnabled,
+        crawlGeneration,
+        archiveGeneration,
       },
       ...params,
     },

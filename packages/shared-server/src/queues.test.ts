@@ -29,4 +29,21 @@ describe("buildCrawlIdempotencyKey", () => {
       buildCrawlIdempotencyKey({ ...base, runInference: false }),
     );
   });
+
+  it("gives different keys for different generations of a crawl", () => {
+    const base = { bookmarkId: "b1", archiveFullPage: true };
+    expect(
+      buildCrawlIdempotencyKey({
+        ...base,
+        crawlGeneration: 4,
+        archiveGeneration: 7,
+      }),
+    ).not.toBe(
+      buildCrawlIdempotencyKey({
+        ...base,
+        crawlGeneration: 5,
+        archiveGeneration: 7,
+      }),
+    );
+  });
 });

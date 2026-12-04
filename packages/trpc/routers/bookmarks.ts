@@ -76,6 +76,10 @@ import {
   emitRateLimitedEvent,
   router,
 } from "../index";
+import {
+  nextArchiveGeneration,
+  nextCrawlGeneration,
+} from "../lib/crawlGenerations";
 import { RuleEngine } from "../lib/ruleEngine";
 import { getBookmarkIdsFromMatcher } from "../lib/search";
 import { reciprocalRankFusion } from "../lib/searchRanking";
@@ -845,10 +849,19 @@ export const bookmarksAppRouter = router({
     )
     .use(ensureBookmarkOwnership)
     .mutation(async ({ input, ctx }) => {
+      const crawlGeneration = await nextCrawlGeneration(
+        ctx.db,
+        input.bookmarkId,
+      );
+      const archiveGeneration = input.archiveFullPage
+        ? await nextArchiveGeneration(ctx.db, input.bookmarkId)
+        : undefined;
       const payload = {
         bookmarkId: input.bookmarkId,
         archiveFullPage: input.archiveFullPage,
         storePdf: input.storePdf,
+        crawlGeneration,
+        archiveGeneration,
       };
       await LowPriorityCrawlerQueue.enqueue(payload, {
         groupId: ctx.user.id,
@@ -896,11 +909,16 @@ export const bookmarksAppRouter = router({
           message: "Offline copies can only be preserved for link bookmarks",
         });
       }
+      const archiveGeneration = await nextArchiveGeneration(
+        ctx.db,
+        input.bookmarkId,
+      );
       const payload = {
         bookmarkId: input.bookmarkId,
         archiveFullPage: input.kind === "fullPageArchive",
         storePdf: input.kind === "pdf",
         offlineCopiesOnly: true,
+        archiveGeneration,
       };
       await LowPriorityCrawlerQueue.enqueue(payload, {
         groupId: ctx.user.id,

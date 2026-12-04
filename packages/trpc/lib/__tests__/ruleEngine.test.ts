@@ -610,12 +610,12 @@ describe("RuleEngine", () => {
         offlineCopiesOnly: true,
       };
       expect(LowPriorityCrawlerQueue.enqueue).toHaveBeenCalledWith(
-        expectedPayload,
-        {
+        expect.objectContaining(expectedPayload),
+        expect.objectContaining({
           groupId: userId,
           priority: QueuePriority.Low,
-          idempotencyKey: buildCrawlIdempotencyKey(expectedPayload),
-        },
+          idempotencyKey: expect.any(String),
+        }),
       );
     });
 

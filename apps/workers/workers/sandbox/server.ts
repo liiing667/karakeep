@@ -76,6 +76,8 @@ async function parseRequest<T extends { ctx: SerializedCrawlContext }>(
   }
   const ctx: CrawlContext = {
     ...request.ctx,
+    crawlGeneration: request.ctx.crawlGeneration ?? 0,
+    archiveGeneration: request.ctx.archiveGeneration ?? 0,
     abortSignal: requestSignal(c, serverConfig.crawler.jobTimeoutSec),
     log: crawlLogger(request.ctx.jobId),
   };

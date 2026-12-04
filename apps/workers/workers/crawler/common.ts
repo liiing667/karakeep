@@ -36,6 +36,10 @@ export interface CrawlContext {
   jobId: string;
   bookmarkId: string;
   userId: string;
+  /** The crawl attempt's token; see bookmarkLinks.crawlGeneration. */
+  crawlGeneration: number;
+  /** The offline-copy attempt's token; see bookmarkLinks.archiveGeneration. */
+  archiveGeneration: number;
   /** The bookmark's URL, before any redirects. */
   url: string;
   abortSignal: AbortSignal;

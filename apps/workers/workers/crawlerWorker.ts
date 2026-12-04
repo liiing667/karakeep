@@ -5,7 +5,8 @@
 //  2a. The URL is a file: download it and turn the bookmark into an asset.
 //  2b. The URL is a webpage: fetch it in the browser (or use a precrawled
 //      archive), parse it in a subprocess, and store metadata, content and
-//      assets. The full-page archive runs last as it's the most failure-prone.
+//      assets. The full-page archive is captured before they are published,
+//      so a failed archive can't replace a good previous snapshot.
 //  3. After crawling: enqueue inference, search, video and webhook jobs.
 // The asset storage helpers are at the bottom.
 //
@@ -171,12 +172,18 @@ export class CrawlerWorker {
           const bookmarkId = job.data.bookmarkId;
           // Offline copy captures don't touch the bookmark's crawl state.
           if (bookmarkId && !job.data.offlineCopiesOnly) {
+            const crawlGeneration = job.data?.crawlGeneration ?? 0;
             await db
               .update(bookmarkLinks)
               .set({
                 crawlStatus: "success",
               })
-              .where(eq(bookmarkLinks.id, bookmarkId));
+              .where(
+                and(
+                  eq(bookmarkLinks.id, bookmarkId),
+                  eq(bookmarkLinks.crawlGeneration, crawlGeneration),
+                ),
+              );
           }
         },
         onError: async (job: DequeuedJobError<ZCrawlLinkRequest>) => {
@@ -194,7 +201,17 @@ export class CrawlerWorker {
             job.numRetriesLeft == 0 &&
             !job.data?.offlineCopiesOnly
           ) {
+            const crawlGeneration = job.data?.crawlGeneration ?? 0;
             await db.transaction((tx) => {
+              const link = tx
+                .select({ generation: bookmarkLinks.crawlGeneration })
+                .from(bookmarkLinks)
+                .where(eq(bookmarkLinks.id, bookmarkId))
+                .get();
+              if (!link || link.generation !== crawlGeneration) {
+                // A newer crawl owns this bookmark now; don't fail it here.
+                return;
+              }
               tx.update(bookmarkLinks)
                 .set({
                   crawlStatus: "failure",
@@ -263,8 +280,14 @@ async function runCrawler(
     return { status: "completed" };
   }
 
-  const { bookmarkId, archiveFullPage, storePdf, offlineCopiesOnly } =
-    request.data;
+  const {
+    bookmarkId,
+    archiveFullPage,
+    storePdf,
+    offlineCopiesOnly,
+    crawlGeneration = 0,
+    archiveGeneration = 0,
+  } = request.data;
   // Add the bookmark id before any database or network work so failed and
   // aborted crawler events remain discoverable by bookmark id.
   addLogFields<"crawlerWorker.run">({
@@ -282,7 +305,22 @@ async function runCrawler(
     contentAssetId: oldContentAssetId,
     precrawledArchiveAssetId,
     probeMetadataAt,
+    crawlGeneration: currentCrawlGeneration,
+    archiveGeneration: currentArchiveGeneration,
   } = await getBookmarkDetails(bookmarkId);
+
+  // A newer enqueue has already superseded this attempt. Retries share the
+  // generation, so this only drops jobs that lost a race to a newer crawl.
+  if (
+    offlineCopiesOnly
+      ? archiveGeneration < currentArchiveGeneration
+      : crawlGeneration < currentCrawlGeneration
+  ) {
+    log.info(
+      `Skipping superseded ${offlineCopiesOnly ? "offline-copy" : "crawl"} attempt (generation ${offlineCopiesOnly ? archiveGeneration : crawlGeneration}, current ${offlineCopiesOnly ? currentArchiveGeneration : currentCrawlGeneration})`,
+    );
+    return { status: "completed" };
+  }
 
   const userData = await db.query.users.findFirst({
     where: eq(users.id, userId),
@@ -298,6 +336,8 @@ async function runCrawler(
     jobId,
     bookmarkId,
     userId,
+    crawlGeneration,
+    archiveGeneration,
     url,
     abortSignal: job.abortSignal,
     runProxy,
@@ -363,13 +403,17 @@ async function runCrawler(
   const isPdf = contentType === ASSET_TYPES.APPLICATION_PDF;
 
   if (isPdf) {
-    await handleAsAssetBookmark(ctx, "pdf");
+    if (!(await handleAsAssetBookmark(ctx, "pdf"))) {
+      return { status: "completed" };
+    }
   } else if (
     contentType &&
     IMAGE_ASSET_TYPES.has(contentType) &&
     SUPPORTED_UPLOAD_ASSET_TYPES.has(contentType)
   ) {
-    await handleAsAssetBookmark(ctx, "image");
+    if (!(await handleAsAssetBookmark(ctx, "image"))) {
+      return { status: "completed" };
+    }
   } else {
     // Chain the early metadata write onto the (still running) probe
     // extraction so a title/thumbnail lands as soon as it's ready, while the
@@ -377,9 +421,11 @@ async function runCrawler(
     // promise before its own metadata write, so within this attempt the
     // early write always precedes the final merged one. Across attempts the
     // ordering can't be relied on (a failed attempt's write may fire after a
-    // retry finished) — that case is guarded by the write itself being
-    // fill-only (see writeProbeMetadata). On retry runs where the probe
-    // metadata was already stored, reload it from the bookmark row instead.
+    // retry finished). The write is both fill-only and guarded by this job's
+    // crawl generation (see writeProbeMetadata), so it can neither overwrite
+    // a newer value nor repopulate fields a newer attempt deliberately
+    // cleared. On retry runs where the probe metadata was already stored,
+    // reload it from the bookmark row instead.
     // Never rejects.
     const probeMetadataPromise = reuseStoredProbeMetadata
       ? loadStoredProbeMetadata(ctx)
@@ -392,7 +438,7 @@ async function runCrawler(
           }
           return metadata;
         });
-    const page = await crawlAndParseUrl(ctx, {
+    const published = await crawlAndParseUrl(ctx, {
       oldAssets: {
         screenshotAssetId: oldScreenshotAssetId,
         pdfAssetId: oldPdfAssetId,
@@ -403,22 +449,20 @@ async function runCrawler(
       forceStorePdf: storePdf ?? false,
       numRetriesLeft,
       probeMetadataPromise,
+      fullPageArchive:
+        !precrawledArchiveAssetId &&
+        (serverConfig.crawler.fullPageArchive || archiveFullPage)
+          ? {
+              oldAssetId: oldFullPageArchiveAssetId,
+              required: archiveFullPage,
+            }
+          : undefined,
     });
 
-    await enqueuePostCrawlJobs(ctx, job);
-
-    // Do the archival as a separate last step as it has the potential for failure
-    if (
-      !precrawledArchiveAssetId &&
-      (serverConfig.crawler.fullPageArchive || archiveFullPage)
-    ) {
-      await storeFullPageArchive(
-        ctx,
-        page.htmlContent,
-        page.url,
-        oldFullPageArchiveAssetId,
-      );
+    if (!published) {
+      return { status: "completed" };
     }
+    await enqueuePostCrawlJobs(ctx, job);
   }
 
   // Record the latency from bookmark creation to crawl completion.
@@ -529,7 +573,12 @@ async function writeProbeMetadata(
       // crawl retries can skip re-fetching it (see loadStoredProbeMetadata).
       probeMetadataAt: new Date(),
     })
-    .where(eq(bookmarkLinks.id, bookmarkId));
+    .where(
+      and(
+        eq(bookmarkLinks.id, bookmarkId),
+        eq(bookmarkLinks.crawlGeneration, ctx.crawlGeneration),
+      ),
+    );
   log.info(`Wrote early metadata from the content-type probe.`);
 }
 
@@ -590,7 +639,7 @@ async function loadStoredProbeMetadata(
  */
 const handleAsAssetBookmark = traced(
   "handleAsAssetBookmark",
-  async (ctx: CrawlContext, assetType: "image" | "pdf") => {
+  async (ctx: CrawlContext, assetType: "image" | "pdf"): Promise<boolean> => {
     const { url, userId, jobId, bookmarkId } = ctx;
     setSpanAttributes({ "asset.type": assetType });
     const downloaded = await downloadAndStoreFile(ctx, url, assetType);
@@ -603,7 +652,17 @@ const handleAsAssetBookmark = traced(
       );
     }
     const fileName = path.basename(new URL(url).pathname);
+    let superseded = false;
     await db.transaction((trx) => {
+      const link = trx
+        .select({ generation: bookmarkLinks.crawlGeneration })
+        .from(bookmarkLinks)
+        .where(eq(bookmarkLinks.id, bookmarkId))
+        .get();
+      if (!link || link.generation !== ctx.crawlGeneration) {
+        superseded = true;
+        return;
+      }
       updateAsset(
         undefined,
         {
@@ -636,6 +695,10 @@ const handleAsAssetBookmark = traced(
         .run();
       trx.delete(bookmarkLinks).where(eq(bookmarkLinks.id, bookmarkId)).run();
     });
+    if (superseded) {
+      await silentDeleteAsset(userId, downloaded.assetId);
+      return false;
+    }
     await AssetPreprocessingQueue.enqueue(
       {
         bookmarkId,
@@ -645,6 +708,7 @@ const handleAsAssetBookmark = traced(
         groupId: userId,
       },
     );
+    return true;
   },
 );
 
@@ -666,19 +730,28 @@ interface CrawlAndParseUrlArgs {
   forceStorePdf: boolean;
   numRetriesLeft: number;
   probeMetadataPromise: Promise<ParseSubprocessOutput["metadata"] | null>;
+  /**
+   * When set, capture a full-page archive as part of this publish. `required`
+   * means a failed archive fails the whole crawl and leaves the previous
+   * generation in place.
+   */
+  fullPageArchive?: {
+    oldAssetId: string | undefined;
+    required: boolean;
+  };
 }
 
 /**
  * Crawls the url, parses it, and persists the bookmark's metadata, content,
- * and assets. Returns the rendered page's html and final url, which the
- * full-page archival (run later by the caller) works from.
+ * and assets as one publish. Returns false when the attempt lost its
+ * generation and was superseded by a newer one.
  */
 const crawlAndParseUrl = traced(
   "crawlAndParseUrl",
   async (
     ctx: CrawlContext,
     args: CrawlAndParseUrlArgs,
-  ): Promise<{ htmlContent: string; url: string }> => {
+  ): Promise<boolean> => {
     const { userId, jobId, bookmarkId, abortSignal, runProxy, log } = ctx;
     const {
       oldAssets,
@@ -686,6 +759,7 @@ const crawlAndParseUrl = traced(
       forceStorePdf,
       numRetriesLeft,
       probeMetadataPromise,
+      fullPageArchive,
     } = args;
     const sanitizedProxyUrl = redactUrlCredentials(
       runProxy.httpsProxy ?? runProxy.httpProxy ?? "",
@@ -740,8 +814,8 @@ const crawlAndParseUrl = traced(
           `[Crawler][${jobId}] Received status code ${statusCode}. Will retry crawl. Retries left: ${numRetriesLeft}`,
         );
       }
-      log.info(
-        `Received status code ${statusCode} on latest retry attempt. Proceeding without retry.`,
+      throw new Error(
+        `[Crawler][${jobId}] Received status code ${statusCode} after all retries. Keeping the previous snapshot.`,
       );
     }
 
@@ -795,6 +869,11 @@ const crawlAndParseUrl = traced(
       title: renderMeta.title,
       htmlContent,
     });
+    if (renderIsChallengePage) {
+      throw new Error(
+        `[Crawler][${jobId}] The rendered page looks like a bot challenge. Keeping the previous snapshot.`,
+      );
+    }
     const renderBlocked =
       shouldRetryCrawlStatusCode(statusCode) || renderIsChallengePage;
     const renderRedirectedToRoot = isDeepPathRedirectedToRoot(
@@ -831,25 +910,6 @@ const crawlAndParseUrl = traced(
       return isNaN(parsed.getTime()) ? null : parsed;
     };
 
-    // Phase 1: Write metadata immediately for fast user feedback.
-    // Content and asset storage happen later and can be slow (banner
-    // image download, screenshot/pdf upload, etc.).
-    await db
-      .update(bookmarkLinks)
-      .set({
-        title: meta.title,
-        description: meta.description,
-        // Don't store data URIs as they're not valid URLs and are usually quite large
-        imageUrl: meta.image?.startsWith("data:") ? null : meta.image,
-        favicon: meta.logo,
-        crawlStatusCode: statusCode,
-        author: meta.author,
-        publisher: meta.publisher,
-        datePublished: parseDate(meta.datePublished),
-        dateModified: parseDate(meta.dateModified),
-      })
-      .where(eq(bookmarkLinks.id, bookmarkId));
-
     let readableContent = parsedReadableContent;
 
     const [screenshotAssetInfo, pdfAssetInfo, htmlContentAssetInfo, banner] =
@@ -882,31 +942,104 @@ const crawlAndParseUrl = traced(
         }
       : null;
 
-    // Phase 2: Write content and asset references.
+    // The archive is part of the same generation as the content. Capture it
+    // before publishing so a failed required archive leaves the old snapshot
+    // and the old body intact.
+    let archiveAssetInfo: {
+      assetId: string;
+      size: number;
+      contentType: string;
+    } | null = null;
+    if (fullPageArchive) {
+      archiveAssetInfo = await deleteUnlessCommitted(
+        createFullPageArchive(ctx, htmlContent, browserUrl),
+        (archive) => archive?.assetId,
+      );
+      if (!archiveAssetInfo) {
+        if (fullPageArchive.required) {
+          throw new Error(
+            `[Crawler][${jobId}] Failed to archive the page. Keeping the previous snapshot.`,
+          );
+        }
+        log.warn(
+          `Failed to archive the page. Keeping the previous snapshot.`,
+        );
+      }
+    }
+
+    // Publish metadata, content and asset references in one transaction. When
+    // the rendered page has no readable content, keep the previous body and
+    // its assessment rather than replacing them with an empty snapshot.
     // TODO(important): Restrict the size of content to store
     const assetIdsToDelete: (string | undefined)[] = [];
-    const inlineHtmlContent =
-      htmlContentAssetInfo.result === "store_inline"
-        ? (readableContent?.content ?? null)
-        : null;
+    const hasReadableContent =
+      htmlContentAssetInfo.result === "store_inline" ||
+      htmlContentAssetInfo.result === "stored";
+    const contentUpdate =
+      !hasReadableContent
+        ? {}
+        : {
+            htmlContent:
+              htmlContentAssetInfo.result === "store_inline"
+                ? (readableContent?.content ?? null)
+                : null,
+            contentAssetId:
+              htmlContentAssetInfo.result === "stored"
+                ? htmlContentAssetInfo.assetId
+                : null,
+            readerViewStatus: finalReaderViewAssessment?.status ?? null,
+            readerViewScore: finalReaderViewAssessment?.score ?? null,
+            readerViewReasons: finalReaderViewAssessment?.reasons ?? null,
+            readerViewClassifierVersion:
+              finalReaderViewAssessment?.classifierVersion ?? null,
+          };
     readableContent = null;
+    let superseded = false;
+    let archiveSkipped = false;
     await db.transaction((txn) => {
+      const link = txn
+        .select({
+          crawlGeneration: bookmarkLinks.crawlGeneration,
+          archiveGeneration: bookmarkLinks.archiveGeneration,
+        })
+        .from(bookmarkLinks)
+        .where(eq(bookmarkLinks.id, bookmarkId))
+        .get();
+      if (!link || link.crawlGeneration !== ctx.crawlGeneration) {
+        superseded = true;
+        return;
+      }
+      const publishArchive =
+        !!archiveAssetInfo &&
+        (!fullPageArchive ||
+          link.archiveGeneration === ctx.archiveGeneration);
+      if (archiveAssetInfo && !publishArchive) {
+        archiveSkipped = true;
+      }
+
       txn
         .update(bookmarkLinks)
         .set({
           crawledAt: new Date(),
-          htmlContent: inlineHtmlContent,
-          contentAssetId:
-            htmlContentAssetInfo.result === "stored"
-              ? htmlContentAssetInfo.assetId
-              : null,
-          readerViewStatus: finalReaderViewAssessment?.status ?? null,
-          readerViewScore: finalReaderViewAssessment?.score ?? null,
-          readerViewReasons: finalReaderViewAssessment?.reasons ?? null,
-          readerViewClassifierVersion:
-            finalReaderViewAssessment?.classifierVersion ?? null,
+          // Metadata only becomes visible with the rest of the snapshot.
+          title: meta.title,
+          description: meta.description,
+          // Don't store data URIs as they're not valid URLs and are usually quite large
+          imageUrl: meta.image?.startsWith("data:") ? null : meta.image,
+          favicon: meta.logo,
+          crawlStatusCode: statusCode,
+          author: meta.author,
+          publisher: meta.publisher,
+          datePublished: parseDate(meta.datePublished),
+          dateModified: parseDate(meta.dateModified),
+          ...contentUpdate,
         })
-        .where(eq(bookmarkLinks.id, bookmarkId))
+        .where(
+          and(
+            eq(bookmarkLinks.id, bookmarkId),
+            eq(bookmarkLinks.crawlGeneration, ctx.crawlGeneration),
+          ),
+        )
         .run();
 
       if (screenshotAssetInfo) {
@@ -960,58 +1093,66 @@ const crawlAndParseUrl = traced(
           txn,
         );
         assetIdsToDelete.push(oldAssets.contentAssetId);
-      } else if (oldAssets.contentAssetId) {
-        // Unlink the old content asset
+      } else if (
+        htmlContentAssetInfo.result === "store_inline" &&
+        oldAssets.contentAssetId
+      ) {
+        // Inline content replaced the old asset-backed body.
         txn.delete(assets).where(eq(assets.id, oldAssets.contentAssetId)).run();
         assetIdsToDelete.push(oldAssets.contentAssetId);
       }
+      if (archiveAssetInfo && publishArchive) {
+        updateAsset(
+          fullPageArchive?.oldAssetId,
+          {
+            id: archiveAssetInfo.assetId,
+            bookmarkId,
+            userId,
+            assetType: AssetTypes.LINK_FULL_PAGE_ARCHIVE,
+            contentType: archiveAssetInfo.contentType,
+            size: archiveAssetInfo.size,
+            fileName: null,
+          },
+          txn,
+        );
+        assetIdsToDelete.push(fullPageArchive?.oldAssetId);
+      }
     });
+    if (superseded) {
+      log.info(`Crawl was superseded before it could publish.`);
+      return false;
+    }
     // Committed: keep the new assets.
     uncommitted.move();
+
+    if (archiveSkipped && archiveAssetInfo) {
+      await silentDeleteAsset(userId, archiveAssetInfo.assetId);
+    }
 
     // Delete the old assets if any
     await Promise.all(
       assetIdsToDelete.map((assetId) => silentDeleteAsset(userId, assetId)),
     );
 
-    return { htmlContent, url: browserUrl };
+    return true;
   },
 );
 
-/**
- * Archives the full page with monolith and stores it as the bookmark's
- * full-page archive, replacing (and deleting) the previous one.
- */
-async function storeFullPageArchive(
+/** Archives the full page and stores it, without publishing it to the bookmark. */
+async function createFullPageArchive(
   ctx: CrawlContext,
   htmlContent: string,
   url: string,
-  oldAssetId: string | undefined,
-): Promise<void> {
-  const { bookmarkId, userId } = ctx;
+): Promise<{
+  assetId: string;
+  size: number;
+  contentType: string;
+} | null> {
   const archiveResult = await archiveWebpage(ctx, htmlContent, url);
   if (!archiveResult) {
-    return;
+    return null;
   }
-  const { assetId, size, contentType } = archiveResult;
-  await db.transaction((txn) => {
-    updateAsset(
-      oldAssetId,
-      {
-        id: assetId,
-        bookmarkId,
-        userId,
-        assetType: AssetTypes.LINK_FULL_PAGE_ARCHIVE,
-        contentType,
-        size,
-        fileName: null,
-      },
-      txn,
-    );
-  });
-  if (oldAssetId) {
-    await silentDeleteAsset(userId, oldAssetId);
-  }
+  return archiveResult;
 }
 
 interface StoreOfflineCopiesArgs {
@@ -1098,42 +1239,113 @@ const storeOfflineCopies = traced(
       );
     }
 
+    // Store the new copies before touching the bookmark. A failed capture
+    // must leave the previous generation intact.
+    using uncommitted = new DisposableStack();
+    let pdfAssetInfo: {
+      assetId: string;
+      contentType: string;
+      size: number;
+      fileName: string | null;
+    } | null = null;
     if (storePdf) {
-      const pdfAssetInfo = await raceWith(
+      pdfAssetInfo = await raceWith(
         storeCapturedAsset(ctx, "pdf", page.pdf),
         abortRace(abortSignal),
       );
       abortSignal.throwIfAborted();
-      if (pdfAssetInfo) {
-        await db.transaction((txn) => {
-          updateAsset(
-            args.oldPdfAssetId,
-            {
-              id: pdfAssetInfo.assetId,
-              bookmarkId,
-              userId,
-              assetType: AssetTypes.LINK_PDF,
-              contentType: pdfAssetInfo.contentType,
-              size: pdfAssetInfo.size,
-              fileName: pdfAssetInfo.fileName,
-            },
-            txn,
-          );
-        });
-        if (args.oldPdfAssetId) {
-          await silentDeleteAsset(userId, args.oldPdfAssetId);
-        }
+      if (!pdfAssetInfo) {
+        throw new Error(
+          `[Crawler][${jobId}] Failed to store the requested PDF. Keeping the previous copy.`,
+        );
       }
+      uncommitted.defer(
+        () => void silentDeleteAsset(userId, pdfAssetInfo?.assetId),
+      );
     }
 
+    let archiveAssetInfo: {
+      assetId: string;
+      contentType: string;
+      size: number;
+    } | null = null;
     if (archiveFullPage) {
-      await storeFullPageArchive(
+      archiveAssetInfo = await createFullPageArchive(
         ctx,
         page.htmlContent,
         page.url,
-        args.oldFullPageArchiveAssetId,
+      );
+      if (!archiveAssetInfo) {
+        throw new Error(
+          `[Crawler][${jobId}] Failed to archive the page. Keeping the previous snapshot.`,
+        );
+      }
+      uncommitted.defer(
+        () => void silentDeleteAsset(userId, archiveAssetInfo?.assetId),
       );
     }
+
+    let superseded = false;
+    const oldAssetsToDelete: string[] = [];
+    await db.transaction((txn) => {
+      const link = txn
+        .select({ generation: bookmarkLinks.archiveGeneration })
+        .from(bookmarkLinks)
+        .where(eq(bookmarkLinks.id, bookmarkId))
+        .get();
+      if (!link || link.generation !== ctx.archiveGeneration) {
+        superseded = true;
+        return;
+      }
+
+      if (pdfAssetInfo) {
+        updateAsset(
+          args.oldPdfAssetId,
+          {
+            id: pdfAssetInfo.assetId,
+            bookmarkId,
+            userId,
+            assetType: AssetTypes.LINK_PDF,
+            contentType: pdfAssetInfo.contentType,
+            size: pdfAssetInfo.size,
+            fileName: pdfAssetInfo.fileName,
+          },
+          txn,
+        );
+        if (args.oldPdfAssetId) {
+          oldAssetsToDelete.push(args.oldPdfAssetId);
+        }
+      }
+
+      if (archiveAssetInfo) {
+        updateAsset(
+          args.oldFullPageArchiveAssetId,
+          {
+            id: archiveAssetInfo.assetId,
+            bookmarkId,
+            userId,
+            assetType: AssetTypes.LINK_FULL_PAGE_ARCHIVE,
+            contentType: archiveAssetInfo.contentType,
+            size: archiveAssetInfo.size,
+            fileName: null,
+          },
+          txn,
+        );
+        if (args.oldFullPageArchiveAssetId) {
+          oldAssetsToDelete.push(args.oldFullPageArchiveAssetId);
+        }
+      }
+    });
+    if (superseded) {
+      log.info(`Offline copy capture was superseded before it could publish.`);
+      return;
+    }
+
+    // Committed: keep the new copies.
+    uncommitted.move();
+    await Promise.all(
+      oldAssetsToDelete.map((assetId) => silentDeleteAsset(userId, assetId)),
+    );
   },
 );
 

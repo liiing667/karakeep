@@ -343,6 +343,14 @@ export const bookmarkLinks = sqliteTable(
       enum: ["pending", "failure", "success"],
     }).default("pending"),
     crawlStatusCode: integer("crawlStatusCode").default(200),
+    // Monotonic token for the latest regular crawl of this link. A crawl only
+    // publishes its metadata/content/assets while its token is still current,
+    // so an older, slower attempt cannot overwrite a newer one.
+    crawlGeneration: integer("crawlGeneration").notNull().default(0),
+    // Same idea for on-demand offline copies (full-page archive / PDF), which
+    // must not overwrite each other. Kept separate from crawlGeneration so an
+    // offline copy capture doesn't cancel a concurrent content crawl.
+    archiveGeneration: integer("archiveGeneration").notNull().default(0),
     // When the pre-crawl probe last extracted and stored this link's metadata.
     // Lets crawl retries skip re-fetching it.
     probeMetadataAt: integer("probeMetadataAt", { mode: "timestamp" }),

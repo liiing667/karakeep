@@ -85,6 +85,8 @@ const zCrawlContextSchema = z.object({
   url: z.string(),
   runProxy: zRunProxySchema,
   browserCrawlingEnabled: z.boolean(),
+  crawlGeneration: z.number().int().nonnegative().optional(),
+  archiveGeneration: z.number().int().nonnegative().optional(),
 });
 export type SerializedCrawlContext = z.infer<typeof zCrawlContextSchema>;
 

@@ -26,6 +26,7 @@ import {
 import { AuthedContext } from "..";
 import { List } from "../models/lists";
 import { RuleEngineRuleModel } from "../models/rules";
+import { nextArchiveGeneration } from "./crawlGenerations";
 
 async function fetchBookmark(db: AuthedContext["db"], bookmarkId: string) {
   return await db.query.bookmarks.findFirst({
@@ -302,10 +303,15 @@ export class RuleEngine {
         return `Removed from list ${action.listId}`;
       }
       case "downloadFullPageArchive": {
+        const archiveGeneration = await nextArchiveGeneration(
+          this.ctx.db,
+          this.bookmark.id,
+        );
         const payload = {
           bookmarkId: this.bookmark.id,
           archiveFullPage: true,
           offlineCopiesOnly: true,
+          archiveGeneration,
         };
         await LowPriorityCrawlerQueue.enqueue(payload, {
           groupId: this.bookmark.userId,

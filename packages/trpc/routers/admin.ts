@@ -46,6 +46,7 @@ import { getVectorStoreClient } from "@karakeep/shared/vectorStore";
 
 import { setUserPassword } from "../auth";
 import { createAdminScopedProcedure, router } from "../index";
+import { nextCrawlGeneration } from "../lib/crawlGenerations";
 import { Bookmark } from "../models/bookmarks";
 import { User } from "../models/users";
 import { syncStripeDataToDatabase } from "./subscriptions";
@@ -288,12 +289,14 @@ export const adminAppRouter = router({
         );
 
       await Promise.all(
-        bookmarkIds.map((b) => {
+        bookmarkIds.map(async (b) => {
+          const crawlGeneration = await nextCrawlGeneration(ctx.db, b.id);
           const payload = {
             bookmarkId: b.id,
             runInference: input.runInference,
+            crawlGeneration,
           };
-          return LowPriorityCrawlerQueue.enqueue(payload, {
+          await LowPriorityCrawlerQueue.enqueue(payload, {
             priority: QueuePriority.Low,
             idempotencyKey: buildCrawlIdempotencyKey(payload),
           });
@@ -949,7 +952,11 @@ export const adminAppRouter = router({
         });
       }
 
-      const payload = { bookmarkId: input.bookmarkId };
+      const crawlGeneration = await nextCrawlGeneration(
+        ctx.db,
+        input.bookmarkId,
+      );
+      const payload = { bookmarkId: input.bookmarkId, crawlGeneration };
       await LowPriorityCrawlerQueue.enqueue(payload, {
         priority: QueuePriority.Low,
         groupId: "admin",

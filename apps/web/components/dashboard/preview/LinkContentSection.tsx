@@ -2,8 +2,10 @@ import { useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import Image from "next/image";
 import Link from "next/link";
+import { ActionButton } from "@/components/ui/action-button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/sonner";
 import {
   Tooltip,
   TooltipContent,
@@ -16,6 +18,7 @@ import { AlertTriangle, Info } from "lucide-react";
 import { useQueryState } from "nuqs";
 import { ErrorBoundary } from "react-error-boundary";
 
+import { useRecrawlBookmark } from "@karakeep/shared-react/hooks/bookmarks";
 import {
   BookmarkTypes,
   ZBookmark,
@@ -78,6 +81,42 @@ function ScreenshotSection({ link }: { link: ZBookmarkedLink }) {
         sizes="100vw"
         style={{ width: "100%", height: "auto" }}
       />
+    </div>
+  );
+}
+
+/** A failed refresh keeps the previous snapshot; make that explicit and retryable. */
+function CrawlFailureNotice({
+  bookmarkId,
+  isOwner,
+}: {
+  bookmarkId: string;
+  isOwner: boolean;
+}) {
+  const { t } = useTranslation();
+  const recrawl = useRecrawlBookmark({
+    onSuccess: () => toast.success(t("toasts.bookmarks.refetch")),
+    onError: () => toast.error(t("common.something_went_wrong")),
+  });
+  return (
+    <div className="w-full shrink-0 px-3 pt-4 sm:px-6">
+      <Alert variant="destructive" className="mx-auto max-w-3xl">
+        <AlertTriangle className="h-4 w-4" />
+        <AlertTitle>{t("preview.crawl_failed")}</AlertTitle>
+        <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+          <span>{t("preview.crawl_failed_kept_copy")}</span>
+          {isOwner && (
+            <ActionButton
+              variant="outline"
+              size="sm"
+              loading={recrawl.isPending}
+              onClick={() => recrawl.mutate({ bookmarkId })}
+            >
+              {t("actions.recrawl")}
+            </ActionButton>
+          )}
+        </AlertDescription>
+      </Alert>
     </div>
   );
 }
@@ -282,6 +321,9 @@ export default function LinkContentSection({
 
   return (
     <div className="flex h-full w-full min-w-0 flex-col items-center overflow-hidden">
+      {bookmark.content.crawlStatus === "failure" && (
+        <CrawlFailureNotice bookmarkId={bookmark.id} isOwner={isOwner} />
+      )}
       {toolbarSlot && createPortal(controls, toolbarSlot)}
       {titleSlot &&
         section === "cached" &&

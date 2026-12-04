@@ -87,6 +87,11 @@ export const zCrawlLinkRequestSchema = z.object({
   // storePdf) and leave the rest of the bookmark (crawl status, metadata,
   // content, screenshot, inference) untouched.
   offlineCopiesOnly: z.boolean().optional().default(false),
+  // Tokens that identify the attempt which is allowed to publish this job's
+  // writes. Old queued jobs without them are treated as generation 0 (the
+  // default for existing links), and therefore lose to any later recrawl.
+  crawlGeneration: z.number().int().nonnegative().optional(),
+  archiveGeneration: z.number().int().nonnegative().optional(),
 });
 export type ZCrawlLinkRequest = z.input<typeof zCrawlLinkRequestSchema>;
 
@@ -120,6 +125,9 @@ export const LowPriorityCrawlerQueue = createDeferredQueue<ZCrawlLinkRequest>(
 // distinct keys so non-equivalent crawls are not deduped together.
 export function buildCrawlIdempotencyKey(payload: ZCrawlLinkRequest): string {
   const canonical = zCrawlLinkRequestSchema.parse(payload);
+  // Generations make two attempts distinct. If they were omitted, a second
+  // recrawl could be deduplicated into the first (now stale) queued job,
+  // leaving the bookmark with a generation that has no job to run it.
   return `crawl:${JSON.stringify(canonical, Object.keys(canonical).sort())}`;
 }
 
