@@ -32,3 +32,5 @@ const HTML_ESCAPE_MAP: Record<string, string> = {
 export function escapeHtml(input: string): string {
   return input.replace(/[&'`"<>]/g, (match) => HTML_ESCAPE_MAP[match] || "");
 }
+
+export { htmlToTextContent } from "./htmlText";

@@ -31,8 +31,8 @@ export function makeMobileQueryClient() {
         // shouldDehydrateMutation is false they aren't persisted either -- so
         // the write is silently lost on app kill with the UI still showing it
         // as succeeded. Fail fast instead, so the existing onError handlers
-        // surface a toast. Revisit if we ever implement real offline queuing
-        // (persisted mutations + setMutationDefaults + resumePausedMutations).
+        // surface a toast. Writes that need to survive this have their own
+        // local queues (see pendingLinks and offlineHighlights).
         networkMode: "always",
       },
     },

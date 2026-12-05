@@ -4,6 +4,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { HeaderTextButton } from "@/components/ui/SheetHeader";
 import { useTranslation } from "@/lib/i18n/hooks";
+import {
+  mergeHighlights,
+  useOfflineHighlightRecords,
+} from "@/lib/offlineHighlights";
+import { getOfflineLibraryScope } from "@/lib/offlineLibrary";
+import useAppSettings from "@/lib/settings";
 
 import { useTRPC } from "@karakeep/shared-react/trpc";
 
@@ -12,6 +18,7 @@ export default function BookmarkHighlightsPage() {
   const api = useTRPC();
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const { settings } = useAppSettings();
 
   if (typeof slug !== "string") {
     throw new Error("Unexpected param type");
@@ -22,8 +29,13 @@ export default function BookmarkHighlightsPage() {
       bookmarkId: slug,
     }),
   );
+  const offlineHighlights = useOfflineHighlightRecords(
+    getOfflineLibraryScope(settings),
+    slug,
+  );
+  const highlights = mergeHighlights(data?.highlights ?? [], offlineHighlights);
 
-  if (!data) {
+  if (!data && offlineHighlights.length === 0) {
     return <QueryPageState error={error} onRetry={() => refetch()} />;
   }
 
@@ -49,7 +61,7 @@ export default function BookmarkHighlightsPage() {
         }}
       />
       <HighlightList
-        highlights={data.highlights}
+        highlights={highlights}
         onRefresh={onRefresh}
         isRefreshing={isPending || isPlaceholderData}
       />

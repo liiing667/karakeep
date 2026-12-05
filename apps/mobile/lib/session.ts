@@ -5,7 +5,9 @@ import { useTRPC } from "@karakeep/shared-react/trpc";
 
 import { clearPersistedCache } from "./offlineCache";
 import { clearOfflineDownloadStorage } from "./offlineDownloadPrefs";
+import { clearPendingHighlights } from "./offlineHighlights";
 import { clearOfflineLibrary } from "./offlineLibrary";
+import { clearOfflineReadingProgress } from "./offlineReadingProgress";
 import { resetOfflineDownloads } from "./offlineSync";
 import { clearPendingLinks } from "./pendingLinks";
 import { resetPurchasesUser } from "./purchases";
@@ -43,6 +45,8 @@ export function useSession() {
     // once the key is gone, so a save failing in between can't queue after.
     await signedOut;
     clearPendingLinks();
+    clearPendingHighlights();
+    clearOfflineReadingProgress();
   }, [deleteKey, queryClient, settings, setSettings]);
 
   return {

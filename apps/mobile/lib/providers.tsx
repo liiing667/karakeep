@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Platform } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { OfflineAnnotationsSync } from "@/components/OfflineAnnotationsSync";
 import { OfflineDownloadSync } from "@/components/OfflineDownloadSync";
 import { PendingLinksSync } from "@/components/PendingLinksSync";
 import FullPageSpinner from "@/components/ui/FullPageSpinner";
@@ -67,6 +68,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
             <OfflineDownloadSync />
             <ConnectionStatusProvider enabled={!!settings.apiKey}>
               <PendingLinksSync />
+              <OfflineAnnotationsSync />
               <ReaderSettingsProvider>
                 {children}
                 <Toaster

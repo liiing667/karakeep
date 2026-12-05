@@ -7,6 +7,21 @@ import { useTRPC } from "../trpc";
 
 interface UseReadingProgressOptions {
   bookmarkId: string;
+  /**
+   * A position stored on this device. Mobile callers use it while the server
+   * value is unavailable or older, so a position saved offline survives an
+   * app restart instead of being replaced by a stale cached query.
+   */
+  localPosition?:
+    | (ReadingPosition & {
+        savedAt?: number;
+        pending?: boolean;
+      })
+    | null;
+  /** Persist locally before attempting a server save. */
+  persistPosition?: (position: ReadingPosition) => void;
+  /** Mobile queues saves instead of sending them itself. */
+  remoteSave?: boolean;
 }
 
 /**
@@ -21,17 +36,40 @@ interface UseReadingProgressOptions {
  *
  * Pass the returned `onSavePosition` and `onScrollPositionChange` to ScrollProgressTracker.
  */
-export function useReadingProgress({ bookmarkId }: UseReadingProgressOptions) {
+export function useReadingProgress({
+  bookmarkId,
+  localPosition,
+  persistPosition,
+  remoteSave = true,
+}: UseReadingProgressOptions) {
   const api = useTRPC();
   const queryClient = useQueryClient();
 
-  const { data: progressData } = useQuery(
+  const { data: progressData, dataUpdatedAt: progressDataUpdatedAt } = useQuery(
     api.bookmarks.getReadingProgress.queryOptions({ bookmarkId }),
   );
 
-  const readingProgressOffset = progressData?.readingProgressOffset;
-  const readingProgressAnchor = progressData?.readingProgressAnchor;
-  const readingProgressPercent = progressData?.readingProgressPercent;
+  // A local pending save always wins. A local copy that has already been
+  // synced only wins over data fetched before it was written; once the query
+  // has newer server data, that is the authoritative position.
+  const preferLocalProgress =
+    !!localPosition &&
+    (localPosition.pending ||
+      progressData === undefined ||
+      (localPosition.savedAt ?? 0) > progressDataUpdatedAt);
+
+  const readingProgressOffset =
+    preferLocalProgress && localPosition
+      ? localPosition.offset
+      : progressData?.readingProgressOffset;
+  const readingProgressAnchor =
+    preferLocalProgress && localPosition
+      ? localPosition.anchor
+      : progressData?.readingProgressAnchor;
+  const readingProgressPercent =
+    preferLocalProgress && localPosition
+      ? localPosition.percent
+      : progressData?.readingProgressPercent;
 
   // Capture initial reading progress on first load — stays stable across re-fetches
   const initialProgressRef = useRef<{
@@ -104,14 +142,19 @@ export function useReadingProgress({ bookmarkId }: UseReadingProgressOptions) {
       if (bannerVisibleRef.current) return;
       if (lastSavedOffset.current === position.offset) return;
       lastSavedOffset.current = position.offset;
-      updateProgress({
-        bookmarkId,
-        readingProgressOffset: position.offset,
-        readingProgressAnchor: position.anchor,
-        readingProgressPercent: position.percent,
-      });
+      if (persistPosition) {
+        persistPosition(position);
+      }
+      if (remoteSave) {
+        updateProgress({
+          bookmarkId,
+          readingProgressOffset: position.offset,
+          readingProgressAnchor: position.anchor,
+          readingProgressPercent: position.percent,
+        });
+      }
     },
-    [bookmarkId, updateProgress],
+    [bookmarkId, persistPosition, remoteSave, updateProgress],
   );
 
   // Responsive — called on every throttled scroll for banner dismissal

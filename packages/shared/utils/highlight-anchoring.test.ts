@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import {
   getHighlightContext,
   HighlightAnchor,
+  resolveHighlightRangeInHtml,
   resolveHighlightRange,
 } from "./highlight-anchoring";
 
@@ -32,6 +33,16 @@ const ORIGINAL =
   "In the end, the fox and the cat became friends.";
 
 describe("resolveHighlightRange", () => {
+  test("resolves a highlight against a re-crawled HTML body", () => {
+    const anchor = anchorFor(ORIGINAL, "the cat sat on the mat");
+    const updated =
+      "<p>A brand new intro paragraph.</p><p>" + ORIGINAL + "</p>";
+    const range = resolveHighlightRangeInHtml(updated, anchor)!;
+    expect(
+      updated.replace(/<[^>]*>/g, "").slice(range.startOffset, range.endOffset),
+    ).toBe("the cat sat on the mat");
+  });
+
   test("returns offsets unchanged when nothing moved", () => {
     const anchor = anchorFor(ORIGINAL, "the cat sat on the mat");
     expect(resolveHighlightRange(ORIGINAL, anchor)).toEqual({

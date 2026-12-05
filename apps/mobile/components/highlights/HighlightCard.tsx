@@ -5,11 +5,18 @@ import { AppIcon } from "@/components/ui/AppIcon";
 import { Text } from "@/components/ui/Text";
 import { getBookmarkDisplayTitle } from "@/lib/bookmarkDisplay";
 import { getIntlLocale } from "@/lib/i18n";
+import { getOfflineLibraryScope } from "@/lib/offlineLibrary";
+import {
+  deleteOfflineHighlight,
+  hasOfflineHighlight,
+} from "@/lib/offlineHighlights";
 import {
   useCommonActions,
   useCommonStrings,
   useTranslation,
 } from "@/lib/i18n/hooks";
+import useAppSettings from "@/lib/settings";
+import { useConnectionStatus } from "@/lib/useConnectionStatus";
 import { useColorScheme } from "@/lib/useColorScheme";
 import { useMenuIconColors } from "@/lib/useMenuIconColors";
 import { MenuView } from "@react-native-menu/menu";
@@ -43,6 +50,14 @@ export default function HighlightCard({
   const api = useTRPC();
   const { colors } = useColorScheme();
   const { menuIconColor, destructiveMenuIconColor } = useMenuIconColors();
+  const { settings } = useAppSettings();
+  const connectionStatus = useConnectionStatus();
+  const scope = getOfflineLibraryScope(settings);
+  const isLocalHighlight = hasOfflineHighlight(
+    scope,
+    highlight.bookmarkId,
+    highlight.id,
+  );
 
   const { mutate: deleteHighlight, isPending: isDeleting } = useDeleteHighlight(
     {
@@ -67,7 +82,17 @@ export default function HighlightCard({
         { text: actions.cancel, style: "cancel" },
         {
           text: t("bookmark_actions.delete"),
-          onPress: () => deleteHighlight({ highlightId: highlight.id }),
+          onPress: () => {
+            if (isLocalHighlight || connectionStatus !== "online") {
+              deleteOfflineHighlight(scope, highlight.bookmarkId, highlight.id);
+              toast({
+                message: t("highlights.deleted_toast"),
+                showProgress: false,
+              });
+              return;
+            }
+            deleteHighlight({ highlightId: highlight.id });
+          },
           style: "destructive",
         },
       ],
