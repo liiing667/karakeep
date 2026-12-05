@@ -1400,6 +1400,8 @@
     "fetch_error_description": "We couldn't fetch the content for this link. The page may be protected, require authentication, or be temporarily unavailable.",
     "crawling_in_progress": "Fetching page content…",
     "crawl_failed": "Couldn't fetch this page",
+    "crawl_failed_snapshot_kept": "The latest fetch failed, so the previously saved snapshot is still shown. Nothing was lost.",
+    "crawl_failed_retry": "Retry fetch",
     "continue_reading": "Continue where you left off",
     "continue_reading_percent": "Continue where you left off ({{percent}}%)",
     "continue_button": "Continue",

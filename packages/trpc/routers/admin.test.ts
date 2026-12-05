@@ -192,11 +192,18 @@ describe("Admin Routes", () => {
         {
           bookmarkId: recentLink.id,
           runInference: false,
+          crawlGeneration: 1,
         },
         expect.objectContaining({
           priority: QueuePriority.Low,
         }),
       );
+      const recrawled = await db.query.bookmarkLinks.findFirst({
+        where: eq(bookmarkLinks.id, recentLink.id),
+        columns: { crawlGeneration: true, crawlStatus: true },
+      });
+      expect(recrawled?.crawlGeneration).toBe(1);
+      expect(recrawled?.crawlStatus).toBe("pending");
     });
 
     test<CustomTestContext>("preserves the search index for a time-limited reindex", async ({

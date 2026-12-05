@@ -83,6 +83,12 @@ export const zCrawlLinkRequestSchema = z.object({
   runInference: z.boolean().optional(),
   archiveFullPage: z.boolean().optional().default(false),
   storePdf: z.boolean().optional().default(false),
+  // The bookmark's crawl generation at enqueue time. The worker only
+  // publishes a job's snapshot while its generation still matches, so a late
+  // job from an older recrawl can't overwrite a newer snapshot. Optional for
+  // backward compatibility with jobs enqueued by older clients (treated as
+  // generation 0, the value every existing row starts at).
+  crawlGeneration: z.number().optional(),
   // When set, only capture the requested offline copies (archiveFullPage /
   // storePdf) and leave the rest of the bookmark (crawl status, metadata,
   // content, screenshot, inference) untouched.

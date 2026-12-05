@@ -77,6 +77,10 @@ import { CAPTURED_ASSETS, crawlLogger, span, traced } from "./crawler/common";
 import { localCrawler } from "./crawler/localCrawler";
 import { remoteCrawler } from "./crawler/remoteCrawler";
 import {
+  assessSnapshot,
+  describeSnapshotRejection,
+} from "./crawler/snapshotGuard";
+import {
   bookmarkCrawlLatencyHistogram,
   crawlerStatusCodeCounter,
   workerStatsCounter,
@@ -113,6 +117,146 @@ const crawler: Crawler = serverConfig.sandbox.url
 
 interface CrawlerRunResult {
   status: "completed";
+}
+
+/** Thrown when a job's crawl generation no longer matches the bookmark. */
+export class StaleCrawlGenerationError extends Error {
+  constructor(bookmarkId: string, expected: number, actual: number) {
+    super(
+      `[Crawler] Bookmark ${bookmarkId} moved to crawl generation ${actual}; ` +
+        `this job belongs to generation ${expected} and will not publish.`,
+    );
+    this.name = "StaleCrawlGenerationError";
+  }
+}
+
+/**
+ * Reads the bookmark's current crawl generation. A job snapshots it when it
+ * starts and calls this right before publishing; a mismatch means the user
+ * enqueued a newer crawl (or retried) while this job was running, so its
+ * snapshot is stale and must be discarded.
+ */
+async function getCurrentCrawlGeneration(bookmarkId: string): Promise<number> {
+  const link = await db.query.bookmarkLinks.findFirst({
+    where: eq(bookmarkLinks.id, bookmarkId),
+    columns: { crawlGeneration: true },
+  });
+  // A deleted bookmark has no current generation; nothing to publish into.
+  return link?.crawlGeneration ?? Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Throws {@link StaleCrawlGenerationError} when the bookmark has moved to a
+ * newer crawl generation since this job started. The job's stored-but
+ * uncommitted assets are cleaned up by the caller's DisposableStack.
+ */
+async function assertCrawlGenerationCurrent(
+  bookmarkId: string,
+  expectedGeneration: number,
+  log: CrawlContext["log"],
+): Promise<void> {
+  const currentGeneration = await getCurrentCrawlGeneration(bookmarkId);
+  if (currentGeneration !== expectedGeneration) {
+    log.warn(
+      `Crawl generation changed from ${expectedGeneration} to ${currentGeneration}; aborting this stale job without publishing.`,
+    );
+    throw new StaleCrawlGenerationError(
+      bookmarkId,
+      expectedGeneration,
+      currentGeneration,
+    );
+  }
+}
+
+/**
+ * Runner callback after a crawl job finishes successfully. The bookmark's
+ * crawl status is only flipped to "success" when the job still represents the
+ * bookmark's current crawl generation.
+ */
+export async function handleCrawlComplete(
+  job: DequeuedJob<ZCrawlLinkRequest>,
+): Promise<void> {
+  workerStatsCounter.labels("crawler", "completed").inc();
+  logger.info(`[Crawler][${job.id}] Completed successfully`);
+  const bookmarkId = job.data.bookmarkId;
+  // Offline copy captures don't touch the bookmark's crawl state.
+  if (bookmarkId && !job.data.offlineCopiesOnly) {
+    await db
+      .update(bookmarkLinks)
+      .set({ crawlStatus: "success" })
+      .where(
+        and(
+          eq(bookmarkLinks.id, bookmarkId),
+          eq(bookmarkLinks.crawlGeneration, job.data.crawlGeneration ?? 0),
+        ),
+      );
+  }
+}
+
+/**
+ * Runner callback after a crawl job fails. On the last attempt the bookmark is
+ * marked "failure", but only when the job still represents the current crawl
+ * generation; a superseded generation's failure is discarded so it can never
+ * overwrite a newer crawl's state.
+ */
+export async function handleCrawlError(
+  job: DequeuedJobError<ZCrawlLinkRequest>,
+): Promise<void> {
+  workerStatsCounter.labels("crawler", "failed").inc();
+  if (job.numRetriesLeft == 0) {
+    workerStatsCounter.labels("crawler", "failed_permanent").inc();
+  }
+  logger.error(
+    `[Crawler][${job.id}] Crawling job failed: ${job.error}\n${job.error.stack}`,
+  );
+  const bookmarkId = job.data?.bookmarkId;
+  if (job.error instanceof StaleCrawlGenerationError && bookmarkId) {
+    const currentGeneration = await getCurrentCrawlGeneration(bookmarkId);
+    logger.info(
+      `[Crawler][${job.id}] Discarding stale crawl job (bookmark is on generation ${currentGeneration}).`,
+    );
+    return;
+  }
+  if (bookmarkId && job.numRetriesLeft == 0 && !job.data?.offlineCopiesOnly) {
+    await db.transaction((tx) => {
+      tx.update(bookmarkLinks)
+        .set({ crawlStatus: "failure" })
+        .where(
+          and(
+            eq(bookmarkLinks.id, bookmarkId),
+            eq(bookmarkLinks.crawlGeneration, job.data?.crawlGeneration ?? 0),
+          ),
+        )
+        .run();
+      tx.update(bookmarks)
+        .set({ taggingStatus: null })
+        .where(
+          and(
+            eq(bookmarks.id, bookmarkId),
+            eq(bookmarks.taggingStatus, "pending"),
+          ),
+        )
+        .run();
+      tx.update(bookmarks)
+        .set({ summarizationStatus: null })
+        .where(
+          and(
+            eq(bookmarks.id, bookmarkId),
+            eq(bookmarks.summarizationStatus, "pending"),
+          ),
+        )
+        .run();
+      tx.update(bookmarks)
+        .set({ embeddingStatus: null })
+        .where(
+          and(
+            eq(bookmarks.id, bookmarkId),
+            eq(bookmarks.embeddingStatus, "pending"),
+          ),
+        )
+        .run();
+    });
+  }
 }
 
 export class CrawlerWorker {
@@ -164,79 +308,8 @@ export class CrawlerWorker {
             runCrawler(job, queue.opts.defaultJobArgs.numRetries),
           ),
         ),
-        onComplete: async (job: DequeuedJob<ZCrawlLinkRequest>) => {
-          workerStatsCounter.labels("crawler", "completed").inc();
-          const jobId = job.id;
-          logger.info(`[Crawler][${jobId}] Completed successfully`);
-          const bookmarkId = job.data.bookmarkId;
-          // Offline copy captures don't touch the bookmark's crawl state.
-          if (bookmarkId && !job.data.offlineCopiesOnly) {
-            await db
-              .update(bookmarkLinks)
-              .set({
-                crawlStatus: "success",
-              })
-              .where(eq(bookmarkLinks.id, bookmarkId));
-          }
-        },
-        onError: async (job: DequeuedJobError<ZCrawlLinkRequest>) => {
-          workerStatsCounter.labels("crawler", "failed").inc();
-          if (job.numRetriesLeft == 0) {
-            workerStatsCounter.labels("crawler", "failed_permanent").inc();
-          }
-          const jobId = job.id;
-          logger.error(
-            `[Crawler][${jobId}] Crawling job failed: ${job.error}\n${job.error.stack}`,
-          );
-          const bookmarkId = job.data?.bookmarkId;
-          if (
-            bookmarkId &&
-            job.numRetriesLeft == 0 &&
-            !job.data?.offlineCopiesOnly
-          ) {
-            await db.transaction((tx) => {
-              tx.update(bookmarkLinks)
-                .set({
-                  crawlStatus: "failure",
-                })
-                .where(eq(bookmarkLinks.id, bookmarkId))
-                .run();
-              tx.update(bookmarks)
-                .set({
-                  taggingStatus: null,
-                })
-                .where(
-                  and(
-                    eq(bookmarks.id, bookmarkId),
-                    eq(bookmarks.taggingStatus, "pending"),
-                  ),
-                )
-                .run();
-              tx.update(bookmarks)
-                .set({
-                  summarizationStatus: null,
-                })
-                .where(
-                  and(
-                    eq(bookmarks.id, bookmarkId),
-                    eq(bookmarks.summarizationStatus, "pending"),
-                  ),
-                )
-                .run();
-              tx.update(bookmarks)
-                .set({
-                  embeddingStatus: null,
-                })
-                .where(
-                  and(
-                    eq(bookmarks.id, bookmarkId),
-                    eq(bookmarks.embeddingStatus, "pending"),
-                  ),
-                )
-                .run();
-            });
-          }
-        },
+        onComplete: handleCrawlComplete,
+        onError: handleCrawlError,
       },
       {
         pollIntervalMs: 1000,
@@ -249,7 +322,7 @@ export class CrawlerWorker {
   }
 }
 
-async function runCrawler(
+export async function runCrawler(
   job: DequeuedJob<ZCrawlLinkRequest>,
   maxRetries: number,
 ): Promise<CrawlerRunResult> {
@@ -282,7 +355,21 @@ async function runCrawler(
     contentAssetId: oldContentAssetId,
     precrawledArchiveAssetId,
     probeMetadataAt,
+    crawlGeneration,
   } = await getBookmarkDetails(bookmarkId);
+
+  // Cheap early exit for jobs from a superseded crawl generation (e.g. an
+  // old recrawl job that was still queued/running when the user retried).
+  // Complete without doing any work: the newer generation owns the bookmark,
+  // and onComplete's generation-scoped update leaves its state untouched.
+  // Jobs enqueued by older clients carry no generation and default to 0.
+  const jobGeneration = request.data.crawlGeneration ?? 0;
+  if (jobGeneration !== crawlGeneration) {
+    log.info(
+      `Skipping stale crawl job from generation ${jobGeneration}; the bookmark is on generation ${crawlGeneration}.`,
+    );
+    return { status: "completed" };
+  }
 
   const userData = await db.query.users.findFirst({
     where: eq(users.id, userId),
@@ -385,7 +472,9 @@ async function runCrawler(
       ? loadStoredProbeMetadata(ctx)
       : probeMetadata.then(async (metadata) => {
           if (metadata) {
-            const { error } = await tryCatch(writeProbeMetadata(ctx, metadata));
+            const { error } = await tryCatch(
+              writeProbeMetadata(ctx, metadata, crawlGeneration),
+            );
             if (error) {
               log.warn(`Failed to write early probe metadata: ${error}`);
             }
@@ -403,6 +492,7 @@ async function runCrawler(
       forceStorePdf: storePdf ?? false,
       numRetriesLeft,
       probeMetadataPromise,
+      crawlGeneration,
     });
 
     await enqueuePostCrawlJobs(ctx, job);
@@ -417,6 +507,7 @@ async function runCrawler(
         page.htmlContent,
         page.url,
         oldFullPageArchiveAssetId,
+        crawlGeneration,
       );
     }
   }
@@ -492,6 +583,7 @@ async function checkDomainRateLimit(ctx: CrawlContext): Promise<void> {
 async function writeProbeMetadata(
   ctx: CrawlContext,
   metadata: ParseSubprocessOutput["metadata"],
+  expectedGeneration: number,
 ) {
   const { bookmarkId, log } = ctx;
   // Don't store data URIs as they're not valid URLs and are usually quite large
@@ -529,7 +621,12 @@ async function writeProbeMetadata(
       // crawl retries can skip re-fetching it (see loadStoredProbeMetadata).
       probeMetadataAt: new Date(),
     })
-    .where(eq(bookmarkLinks.id, bookmarkId));
+    .where(
+      and(
+        eq(bookmarkLinks.id, bookmarkId),
+        eq(bookmarkLinks.crawlGeneration, expectedGeneration),
+      ),
+    );
   log.info(`Wrote early metadata from the content-type probe.`);
 }
 
@@ -666,6 +763,8 @@ interface CrawlAndParseUrlArgs {
   forceStorePdf: boolean;
   numRetriesLeft: number;
   probeMetadataPromise: Promise<ParseSubprocessOutput["metadata"] | null>;
+  /** Generation this job belongs to; publishing is gated on it still matching. */
+  crawlGeneration: number;
 }
 
 /**
@@ -686,6 +785,7 @@ const crawlAndParseUrl = traced(
       forceStorePdf,
       numRetriesLeft,
       probeMetadataPromise,
+      crawlGeneration,
     } = args;
     const sanitizedProxyUrl = redactUrlCredentials(
       runProxy.httpsProxy ?? runProxy.httpProxy ?? "",
@@ -823,6 +923,32 @@ const crawlAndParseUrl = traced(
       renderIsChallengePage,
     );
 
+    // Only a complete snapshot is allowed to replace the bookmark's current
+    // generation. A blocked/challenge page or a render with no readable
+    // article is rejected: publishing it would blank the content and drop
+    // the previous banner even though the old snapshot was usable. The
+    // uncommitted asset stack below then cleans up everything this attempt
+    // stored, leaving the previous generation untouched.
+    const snapshotVerdict = assessSnapshot({
+      statusCode,
+      htmlContent,
+      title: renderMeta.title,
+      readableContent: parsedReadableContent?.content,
+    });
+    if (!snapshotVerdict.complete) {
+      const reason = describeSnapshotRejection(snapshotVerdict.reason);
+      log.warn(
+        `Rejecting incomplete crawl snapshot (${snapshotVerdict.reason}): ${reason}. ` +
+          `The previous snapshot, if any, is kept.`,
+      );
+      setSpanAttributes({
+        "crawler.snapshot_rejected": snapshotVerdict.reason,
+      });
+      throw new Error(
+        `[Crawler][${jobId}] Incomplete snapshot rejected: ${reason}`,
+      );
+    }
+
     const parseDate = (date: string | null | undefined) => {
       if (!date) {
         return null;
@@ -833,7 +959,10 @@ const crawlAndParseUrl = traced(
 
     // Phase 1: Write metadata immediately for fast user feedback.
     // Content and asset storage happen later and can be slow (banner
-    // image download, screenshot/pdf upload, etc.).
+    // image download, screenshot/pdf upload, etc.). The write is scoped to
+    // this job's generation: if a newer crawl started meanwhile, the stale
+    // job must not overwrite its metadata.
+    await assertCrawlGenerationCurrent(bookmarkId, crawlGeneration, log);
     await db
       .update(bookmarkLinks)
       .set({
@@ -848,7 +977,12 @@ const crawlAndParseUrl = traced(
         datePublished: parseDate(meta.datePublished),
         dateModified: parseDate(meta.dateModified),
       })
-      .where(eq(bookmarkLinks.id, bookmarkId));
+      .where(
+        and(
+          eq(bookmarkLinks.id, bookmarkId),
+          eq(bookmarkLinks.crawlGeneration, crawlGeneration),
+        ),
+      );
 
     let readableContent = parsedReadableContent;
 
@@ -890,7 +1024,14 @@ const crawlAndParseUrl = traced(
         ? (readableContent?.content ?? null)
         : null;
     readableContent = null;
+    // Re-check right before the commit: the banner/screenshot downloads can
+    // take a while, during which a newer crawl may have been requested.
+    await assertCrawlGenerationCurrent(bookmarkId, crawlGeneration, log);
     await db.transaction((txn) => {
+      // Belt-and-braces: even inside the transaction, only touch the row when
+      // it is still this job's generation. The WHERE makes the update a no-op
+      // (rather than a clobber) if the generation changed between the check
+      // and the transaction acquiring its write lock.
       txn
         .update(bookmarkLinks)
         .set({
@@ -906,7 +1047,12 @@ const crawlAndParseUrl = traced(
           readerViewClassifierVersion:
             finalReaderViewAssessment?.classifierVersion ?? null,
         })
-        .where(eq(bookmarkLinks.id, bookmarkId))
+        .where(
+          and(
+            eq(bookmarkLinks.id, bookmarkId),
+            eq(bookmarkLinks.crawlGeneration, crawlGeneration),
+          ),
+        )
         .run();
 
       if (screenshotAssetInfo) {
@@ -981,17 +1127,34 @@ const crawlAndParseUrl = traced(
 /**
  * Archives the full page with monolith and stores it as the bookmark's
  * full-page archive, replacing (and deleting) the previous one.
+ *
+ * When `expectedGeneration` is given (a regular crawl), the archive is only
+ * published while the bookmark is still on that crawl generation, so a late
+ * archival job can never replace a newer generation's archive. Offline-copy
+ * jobs intentionally don't touch crawl state and pass no generation.
  */
 async function storeFullPageArchive(
   ctx: CrawlContext,
   htmlContent: string,
   url: string,
   oldAssetId: string | undefined,
+  expectedGeneration?: number,
 ): Promise<void> {
-  const { bookmarkId, userId } = ctx;
+  const { bookmarkId, userId, log } = ctx;
   const archiveResult = await archiveWebpage(ctx, htmlContent, url);
   if (!archiveResult) {
     return;
+  }
+  if (expectedGeneration !== undefined) {
+    const currentGeneration = await getCurrentCrawlGeneration(bookmarkId);
+    if (currentGeneration !== expectedGeneration) {
+      log.warn(
+        `Dropping a full-page archive from stale crawl generation ${expectedGeneration} ` +
+          `(current: ${currentGeneration}); keeping the existing archive.`,
+      );
+      await silentDeleteAsset(userId, archiveResult.assetId);
+      return;
+    }
   }
   const { assetId, size, contentType } = archiveResult;
   await db.transaction((txn) => {

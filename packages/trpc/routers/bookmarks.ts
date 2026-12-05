@@ -1,5 +1,5 @@
 import { experimental_trpcMiddleware, TRPCError } from "@trpc/server";
-import { and, eq, gt, inArray, like, lt, or } from "drizzle-orm";
+import { and, eq, gt, inArray, like, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import {
@@ -845,27 +845,45 @@ export const bookmarksAppRouter = router({
     )
     .use(ensureBookmarkOwnership)
     .mutation(async ({ input, ctx }) => {
-      const payload = {
-        bookmarkId: input.bookmarkId,
-        archiveFullPage: input.archiveFullPage,
-        storePdf: input.storePdf,
-      };
-      await LowPriorityCrawlerQueue.enqueue(payload, {
-        groupId: ctx.user.id,
-        priority: QueuePriority.Low,
-        idempotencyKey: buildCrawlIdempotencyKey(payload),
-      });
-      ctx.db.transaction((tx) => {
-        tx.update(bookmarkLinks)
-          .set({ crawlStatus: "pending" })
+      // Bump the crawl generation first and enqueue the job carrying it. A
+      // job only publishes while its generation still matches, so an older
+      // crawl that is still queued/running can never overwrite this recrawl's
+      // snapshot (or flip its crawl status back when it gives up).
+      const updated = ctx.db.transaction((tx) => {
+        const rows = tx
+          .update(bookmarkLinks)
+          .set({
+            crawlStatus: "pending",
+            crawlGeneration: sql`${bookmarkLinks.crawlGeneration} + 1`,
+          })
           .where(eq(bookmarkLinks.id, input.bookmarkId))
-          .run();
+          .returning({ crawlGeneration: bookmarkLinks.crawlGeneration })
+          .all();
         // Clients poll a bookmark that's still loading, backing off from when
         // it was last modified, so the bookmark's own row has to change too.
         tx.update(bookmarks)
           .set({ modifiedAt: new Date() })
           .where(eq(bookmarks.id, input.bookmarkId))
           .run();
+        return rows;
+      });
+      const crawlGeneration = updated[0]?.crawlGeneration;
+      if (crawlGeneration === undefined) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "The bookmark either doesn't exist or is not a link",
+        });
+      }
+      const payload = {
+        bookmarkId: input.bookmarkId,
+        archiveFullPage: input.archiveFullPage,
+        storePdf: input.storePdf,
+        crawlGeneration,
+      };
+      await LowPriorityCrawlerQueue.enqueue(payload, {
+        groupId: ctx.user.id,
+        priority: QueuePriority.Low,
+        idempotencyKey: buildCrawlIdempotencyKey(payload),
       });
     }),
   // Captures an offline copy (a PDF or a full-page archive) of a link without

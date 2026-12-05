@@ -12,15 +12,17 @@ import {
 import { useSession } from "@/lib/auth/client";
 import { Trans, useTranslation } from "@/lib/i18n/client";
 import { useReaderSettings } from "@/lib/readerSettings";
-import { AlertTriangle, Info } from "lucide-react";
+import { AlertTriangle, Info, RotateCw } from "lucide-react";
 import { useQueryState } from "nuqs";
 import { ErrorBoundary } from "react-error-boundary";
+import { toast } from "sonner";
 
 import {
   BookmarkTypes,
   ZBookmark,
   ZBookmarkedLink,
 } from "@karakeep/shared/types/bookmarks";
+import { useRecrawlBookmark } from "@karakeep/shared-react/hooks/bookmarks";
 import { READER_FONT_FAMILIES } from "@karakeep/shared/types/readers";
 import { getBookmarkDisplayTitle } from "@karakeep/shared/utils/bookmarkUtils";
 
@@ -103,6 +105,59 @@ function PDFSection({ link }: { link: ZBookmarkedLink }) {
       src={`/api/assets/${link.pdfAssetId}`}
       className="relative h-full min-w-full"
     />
+  );
+}
+
+/**
+ * Shown when the latest crawl failed. The worker rejects incomplete snapshots,
+ * so whatever content is on screen is the previous (still valid) generation.
+ * The banner makes that explicit and offers the one-tap retry that starts a
+ * fresh crawl generation.
+ */
+function CrawlFailureBanner({ bookmark }: { bookmark: ZBookmark }) {
+  const { t } = useTranslation();
+  const recrawl = useRecrawlBookmark({
+    onSuccess: () => {
+      toast.success(t("toasts.bookmarks.refetch"));
+    },
+    onError: (e) => {
+      toast.error(e.message);
+    },
+  });
+
+  return (
+    <div
+      role="alert"
+      className="border-b border-amber-200 bg-amber-50 px-4 py-2.5 dark:border-amber-900 dark:bg-amber-950/40"
+    >
+      <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-x-3 gap-y-2">
+        <AlertTriangle
+          aria-hidden
+          className="size-4 shrink-0 text-amber-600 dark:text-amber-400"
+        />
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-medium text-amber-900 dark:text-amber-200">
+            {t("preview.crawl_failed")}
+          </p>
+          <p className="text-xs text-amber-800 dark:text-amber-300">
+            {t("preview.crawl_failed_snapshot_kept")}
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-8 shrink-0"
+          disabled={recrawl.isPending}
+          onClick={() => recrawl.mutate({ bookmarkId: bookmark.id })}
+        >
+          <RotateCw
+            aria-hidden
+            className={recrawl.isPending ? "size-3.5 animate-spin" : "size-3.5"}
+          />
+          {t("preview.crawl_failed_retry")}
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -292,6 +347,9 @@ export default function LinkContentSection({
           </p>,
           titleSlot,
         )}
+      {isOwner && bookmark.content.crawlStatus === "failure" && (
+        <CrawlFailureBanner bookmark={bookmark} />
+      )}
       <div className="min-h-0 w-full min-w-0 flex-1">{content}</div>
     </div>
   );

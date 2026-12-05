@@ -1160,6 +1160,50 @@ describe("Bookmark Routes", () => {
     expect(emptyResult.bookmarks.length).toEqual(0);
   });
 
+  test<CustomTestContext>("recrawlBookmark bumps the crawl generation and carries it on the job", async ({
+    apiCallers,
+    db,
+  }) => {
+    const api = apiCallers[0].bookmarks;
+    const enqueueMock = getTestQueueMocks().lowPriorityCrawlerEnqueue;
+    enqueueMock.mockClear();
+
+    const bookmark = await api.createBookmark({
+      url: "https://generation.example.com",
+      type: BookmarkTypes.LINK,
+    });
+    const before = await db.query.bookmarkLinks.findFirst({
+      where: eq(bookmarkLinks.id, bookmark.id),
+      columns: { crawlGeneration: true },
+    });
+    expect(before?.crawlGeneration).toBe(0);
+
+    await api.recrawlBookmark({ bookmarkId: bookmark.id });
+    expect(enqueueMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        bookmarkId: bookmark.id,
+        crawlGeneration: 1,
+      }),
+      expect.anything(),
+    );
+
+    await api.recrawlBookmark({ bookmarkId: bookmark.id });
+    expect(enqueueMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        bookmarkId: bookmark.id,
+        crawlGeneration: 2,
+      }),
+      expect.anything(),
+    );
+
+    const after = await db.query.bookmarkLinks.findFirst({
+      where: eq(bookmarkLinks.id, bookmark.id),
+      columns: { crawlGeneration: true, crawlStatus: true },
+    });
+    expect(after?.crawlGeneration).toBe(2);
+    expect(after?.crawlStatus).toBe("pending");
+  });
+
   describe("summarizeBookmark", () => {
     const inferFromText = vi.fn<InferenceClient["inferFromText"]>();
 

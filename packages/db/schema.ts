@@ -343,6 +343,11 @@ export const bookmarkLinks = sqliteTable(
       enum: ["pending", "failure", "success"],
     }).default("pending"),
     crawlStatusCode: integer("crawlStatusCode").default(200),
+    // Bumped every time a new crawl generation is requested (recrawl / retry).
+    // A crawl job snapshots this at dequeue time and is only allowed to publish
+    // its snapshot when it still matches, so a late job from an older
+    // generation can never overwrite a newer crawl's content or assets.
+    crawlGeneration: integer("crawlGeneration").notNull().default(0),
     // When the pre-crawl probe last extracted and stored this link's metadata.
     // Lets crawl retries skip re-fetching it.
     probeMetadataAt: integer("probeMetadataAt", { mode: "timestamp" }),

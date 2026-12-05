@@ -1,6 +1,17 @@
 import * as dns from "dns";
 import { TRPCError } from "@trpc/server";
-import { and, asc, count, eq, gt, gte, inArray, or, sum } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  eq,
+  gt,
+  gte,
+  inArray,
+  or,
+  sql,
+  sum,
+} from "drizzle-orm";
 import { z } from "zod";
 
 import {
@@ -287,11 +298,32 @@ export const adminAppRouter = router({
           ),
         );
 
+      // Move every selected link to a fresh crawl generation before enqueuing,
+      // so any still-queued crawl job from the previous generation cannot
+      // overwrite the recrawl's snapshot.
+      const bumped = await ctx.db
+        .update(bookmarkLinks)
+        .set({
+          crawlStatus: "pending",
+          crawlGeneration: sql`${bookmarkLinks.crawlGeneration} + 1`,
+        })
+        .where(
+          inArray(
+            bookmarkLinks.id,
+            bookmarkIds.map((b) => b.id),
+          ),
+        )
+        .returning({
+          id: bookmarkLinks.id,
+          crawlGeneration: bookmarkLinks.crawlGeneration,
+        });
+
       await Promise.all(
-        bookmarkIds.map((b) => {
+        bumped.map((b) => {
           const payload = {
             bookmarkId: b.id,
             runInference: input.runInference,
+            crawlGeneration: b.crawlGeneration,
           };
           return LowPriorityCrawlerQueue.enqueue(payload, {
             priority: QueuePriority.Low,
@@ -949,7 +981,28 @@ export const adminAppRouter = router({
         });
       }
 
-      const payload = { bookmarkId: input.bookmarkId };
+      // Bump the crawl generation and carry it on the job so a stale crawl
+      // still in the queue can't publish over this recrawl.
+      const bumped = ctx.db
+        .update(bookmarkLinks)
+        .set({
+          crawlStatus: "pending",
+          crawlGeneration: sql`${bookmarkLinks.crawlGeneration} + 1`,
+        })
+        .where(eq(bookmarkLinks.id, input.bookmarkId))
+        .returning({ crawlGeneration: bookmarkLinks.crawlGeneration })
+        .all();
+      const crawlGeneration = bumped[0]?.crawlGeneration;
+      if (crawlGeneration === undefined) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Link bookmark not found",
+        });
+      }
+      const payload = {
+        bookmarkId: input.bookmarkId,
+        crawlGeneration,
+      };
       await LowPriorityCrawlerQueue.enqueue(payload, {
         priority: QueuePriority.Low,
         groupId: "admin",

@@ -34,6 +34,10 @@ export async function getBookmarkDetails(bookmarkId: string) {
     createdAt: bookmark.createdAt,
     crawledAt: bookmark.link.crawledAt,
     probeMetadataAt: bookmark.link.probeMetadataAt,
+    // Snapshot of the crawl generation this job belongs to. If the bookmark
+    // is recrawled before this (possibly late) job publishes, the generation
+    // moves on and the job is not allowed to overwrite the newer snapshot.
+    crawlGeneration: bookmark.link.crawlGeneration,
     screenshotAssetId: bookmark.assets.find(
       (a) => a.assetType == AssetTypes.LINK_SCREENSHOT,
     )?.id,

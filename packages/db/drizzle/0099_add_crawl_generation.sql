@@ -1,0 +1,1 @@
+ALTER TABLE `bookmarkLinks` ADD `crawlGeneration` integer DEFAULT 0 NOT NULL;
